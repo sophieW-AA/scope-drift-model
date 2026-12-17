@@ -182,7 +182,8 @@ def parse_args() -> argparse.Namespace:
         choices=["paper", "person"],
         help=(
             "paper uses the paper Leiden block. "
-            "person uses the person Leiden block and stops after Leiden."
+            "person uses the person Leiden block, then deterministic taxonomy "
+            "labelling and scope community profiles (no LLM)."
         ),
     )
 
@@ -368,10 +369,10 @@ def run_person(args: argparse.Namespace, env: dict[str, str], timestamp: str) ->
         print(f"Years:        {args.start_year}-{args.end_year}")
     print(f"RUN_TIMESTAMP={timestamp}")
     print("Dataset:      ocean-tech-adv-analytics-c-tfs.raw_citation_network_data_person")
-    print("Stops after Leiden. Taxonomy, dashboard, read model, and PDF are not run.")
-    if not args.export and args.skip_leiden:
+    if not args.export and args.skip_leiden and args.skip_taxonomy:
         raise SystemExit(
-            "Nothing to do: pass --export, or drop --skip-leiden to cluster an existing person export."
+            "Nothing to do: pass --export, or drop --skip-leiden to cluster an existing person export, "
+            "or drop --skip-taxonomy to label an existing classification."
         )
 
     if args.export:
@@ -379,8 +380,26 @@ def run_person(args: argparse.Namespace, env: dict[str, str], timestamp: str) ->
     if not args.skip_leiden:
         run_step("leiden", REPO / "src" / "subprocess_leiden.py", env)
 
+    if not args.skip_taxonomy:
+        # Deterministic taxonomy labelling of the author communities (top
+        # Frontiers-taxonomy topics of each community's papers; no LLM), plus
+        # scope community profiles. taxonomy_naming also copies both into the
+        # run_{timestamp} dataset. --skip-taxonomy keeps the old Leiden-only
+        # behaviour.
+        env["TAXONOMY_NAMING_MODE"] = "deterministic"
+        run_step(
+            "taxonomy-person",
+            REPO / "src" / "taxonomy_naming.py",
+            env,
+            extra_args=[timestamp],
+        )
+
     print(f"\nPerson network finished for RUN_TIMESTAMP={timestamp}")
     print(f"  Clusters: classification_raw_person_{timestamp}")
+    if not args.skip_taxonomy:
+        print(f"  Taxonomy: taxonomy_labelling.cluster_labels_micro/meso/macro_{timestamp}")
+        print(f"  Scope:    raw_citation_network_data_person.scope_community_profiles_person_{timestamp}")
+        print(f"  Run folder copies: run_{timestamp}.taxonomy_* and .scope_community_profiles")
 
 
 def main() -> None:

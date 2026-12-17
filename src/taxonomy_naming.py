@@ -42,14 +42,23 @@ from textwrap import dedent
 
 import pandas as pd
 from google.cloud import bigquery
-from openai import AuthenticationError, OpenAI
+try:
+    from openai import AuthenticationError, OpenAI
+except ModuleNotFoundError:  # deterministic mode never calls the LLM
+    AuthenticationError = Exception
+    OpenAI = None
 import pandas_gbq
 
 # Load .env file if present. override=True so a stale key in the parent shell
 # or a long-lived notebook kernel cannot shadow the current .env value.
-from dotenv import load_dotenv
+# Optional: main.py loads .env itself before running this as a step, and
+# deterministic mode needs no keys.
+try:
+    from dotenv import load_dotenv
 
-load_dotenv(override=True)
+    load_dotenv(override=True)
+except ModuleNotFoundError:
+    pass
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -178,6 +187,13 @@ LLM_TEMP = 0.0
 MAX_CORE = 4
 MAX_BLEED = 5
 
+# Naming mode: "llm" (GPT names each cluster, the paper-run default) or
+# "deterministic" (no LLM: the top Frontiers-taxonomy L1 topics of a cluster's
+# sampled papers become its core/bleed labels). Person runs use deterministic
+# mode — main.py sets TAXONOMY_NAMING_MODE for them — so an author-network run
+# is reproducible without OpenAI spend.
+NAMING_MODE = os.environ.get("TAXONOMY_NAMING_MODE", "llm").strip().lower()
+
 RUN_DATE = date.today().isoformat()
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -215,10 +231,16 @@ briefs = {}
 # 1. INITIALIZE CLIENTS
 # ══════════════════════════════════════════════════════════════════════════════
 def init_clients():
-    """Initialize BigQuery and OpenAI clients."""
+    """Initialize BigQuery and (unless deterministic) OpenAI clients."""
     global bq, oai
     log.info("Initializing clients...")
     bq = bigquery.Client(project=PROJECT_BILL)
+    if NAMING_MODE == "deterministic":
+        oai = None
+        log.info("Deterministic naming mode: no OpenAI client. Run date: %s", RUN_DATE)
+        return
+    if OpenAI is None:
+        raise RuntimeError("The openai package is required for LLM naming mode")
     api_key = os.environ.get("OPENAI_API_KEY") or os.environ.get("GPT4_OPENAI_KEY")
     if not api_key:
         raise RuntimeError("Set OPENAI_API_KEY environment variable")
@@ -789,6 +811,232 @@ def aggregate_to_higher_levels(df_l2_counts: pd.DataFrame):
             )
     df_l0_agg = pd.DataFrame(l0_rows)
     log.info("(journal, L0) pairs: %d", len(df_l0_agg))
+
+
+def build_deterministic_results(community_ids: list) -> pd.DataFrame:
+    """Label clusters without an LLM, in the flatten_results schema.
+
+    The in-scope L2 counts (df_scope) are rolled up to L1; the top MAX_CORE
+    L1 topics by sampled-article count become tier "core" and the next
+    MAX_BLEED become "bleed". Same output columns as the LLM path, so
+    export_dashboard_labels, attach_l2_to_dashboard and the BigQuery upload
+    are shared. Clusters with no in-scope taxonomy articles get no rows,
+    matching the LLM path's coverage gaps.
+    """
+    if df_scope is None or df_scope.empty:
+        log.warning("Deterministic naming: no in-scope L2 rows — no labels")
+        return pd.DataFrame()
+
+    l1 = (
+        df_scope.groupby(
+            ["journal_id", "l1_taxref", "l1_name", "l0_taxref", "l0_name"],
+            dropna=False,
+        )
+        .agg(n_articles=("n_articles", "sum"), n_l2_topics=("l2_key", "nunique"))
+        .reset_index()
+        .rename(columns={"journal_id": "community_id"})
+    )
+    totals = l1.groupby("community_id")["n_articles"].transform("sum")
+    l1["share"] = l1["n_articles"] / totals.where(totals > 0, 1)
+    # l1_taxref breaks count ties so repeated runs resolve identically
+    l1 = l1.sort_values(
+        ["community_id", "n_articles", "l1_taxref"], ascending=[True, False, True]
+    )
+    l1["rank"] = l1.groupby("community_id").cumcount() + 1
+
+    rows = []
+    for r in l1.itertuples(index=False):
+        if r.rank <= MAX_CORE:
+            tier, tier_rank = "core", int(r.rank)
+        elif r.rank <= MAX_CORE + MAX_BLEED:
+            tier, tier_rank = "bleed", int(r.rank) - MAX_CORE
+        else:
+            continue
+        rows.append(
+            {
+                "cluster_id": int(r.community_id),
+                "community_id": int(r.community_id),
+                "community_name": f"Cluster {int(r.community_id)}",
+                "cluster_level": CLUSTER_LEVEL,
+                "n_community_papers": int(
+                    profiles.get(int(r.community_id), {}).get("n_articles", 0)
+                ),
+                "tier": tier,
+                "cluster_rank": tier_rank,
+                "cluster_key": str(int(r.l1_taxref)),
+                "cluster_name": str(r.l1_name),
+                "taxonomy_level": "level_1",
+                "match_mode": "deterministic_taxonomy",
+                "llm_confidence": "deterministic",
+                "llm_rationale": (
+                    f"{r.share:.1%} of the cluster's in-scope taxonomy articles "
+                    f"({int(r.n_l2_topics)} L2 topics, L0 {r.l0_name})"
+                ),
+                "llm_reasoning": (
+                    "Deterministic label: top Frontiers taxonomy topics of the "
+                    "sampled papers, ranked by article count. No LLM was used."
+                ),
+                "run_date": RUN_DATE,
+            }
+        )
+    df_out = pd.DataFrame(rows)
+    log.info(
+        "Deterministic labels: %d rows (%d communities)",
+        len(df_out),
+        df_out["community_id"].nunique() if len(df_out) else 0,
+    )
+    return df_out
+
+
+# Per-level scope community profiles (person runs), collected across levels
+# and published once by publish_person_outputs.
+scope_profile_frames: list[pd.DataFrame] = []
+
+
+def build_scope_community_profiles(
+    level: str, totals: dict, dashboard: pd.DataFrame, l2_topics: pd.DataFrame
+) -> pd.DataFrame:
+    """One row per community: size, papers, journals, years, and its label.
+
+    Person-run analogue of the paper scope community tables. Counts are over
+    the distinct papers of the community's authors (author_papers_person),
+    not the taxonomy sample; n_sampled_papers says how many of those papers
+    the taxonomy labelling actually saw.
+    """
+    if not PERSON_NETWORK:
+        return pd.DataFrame()
+    _check_level(level)
+    log.info("Building %s scope community profiles...", level)
+
+    authors = bq.query(
+        f"""
+        SELECT CAST({level} AS INT64) AS community_id, COUNT(*) AS n_authors
+        FROM `{TBL_CLASSIF}`
+        WHERE {level} IS NOT NULL
+        GROUP BY community_id
+        """
+    ).to_dataframe()
+    papers = bq.query(
+        f"""
+        WITH cp AS (
+            SELECT DISTINCT CAST(c.{level} AS INT64) AS community_id,
+                   CAST(ap.publication_id AS INT64) AS publication_id
+            FROM `{TBL_CLASSIF}` c
+            JOIN `{TBL_AUTHOR_PAPERS}` ap ON c.int_id = ap.int_id
+            WHERE c.{level} IS NOT NULL AND ap.publication_id IS NOT NULL
+        )
+        SELECT cp.community_id,
+               COUNT(*) AS n_papers,
+               COUNT(DISTINCT p.JournalId) AS n_journals,
+               MIN(p.PublishedYear) AS year_min,
+               MAX(p.PublishedYear) AS year_max
+        FROM cp
+        JOIN `{TBL_PUB}` p ON CAST(p.PublicationId AS INT64) = cp.publication_id
+        GROUP BY cp.community_id
+        """
+    ).to_dataframe()
+
+    out = authors.merge(papers, on="community_id", how="left")
+    out["n_sampled_papers"] = out["community_id"].map(
+        {cid: sampled for cid, (_, sampled) in totals.items()}
+    )
+    if dashboard is not None and not dashboard.empty:
+        lab = dashboard[
+            ["cluster_id", "short_label", "taxonomy_key", "taxonomy_level"]
+        ].rename(columns={"cluster_id": "community_id"})
+        out = out.merge(lab, on="community_id", how="left")
+    for col in ("short_label", "taxonomy_key", "taxonomy_level"):
+        if col not in out.columns:
+            out[col] = ""
+        out[col] = out[col].fillna("")
+    if l2_topics is not None and not l2_topics.empty:
+        top = (
+            l2_topics[l2_topics["l2_rank"] == 1]
+            .set_index("community_id")[
+                ["unit_name", "l1_roll_name", "l1_roll_share", "l1_roll_margin",
+                 "l2_top_name" if "l2_top_name" in l2_topics.columns else "l2_name"]
+            ]
+            .rename(columns={"l2_name": "l2_top_name"})
+        )
+        out = out.merge(top, left_on="community_id", right_index=True, how="left")
+    for col, default in (
+        ("unit_name", ""), ("l1_roll_name", ""), ("l2_top_name", ""),
+        ("l1_roll_share", 0.0), ("l1_roll_margin", 0.0),
+    ):
+        if col not in out.columns:
+            out[col] = default
+        out[col] = out[col].fillna(default)
+    out["labelled"] = out["short_label"].astype(str).str.strip() != ""
+    out["label_source"] = NAMING_MODE
+    out["level"] = level
+    out["run_timestamp"] = RUN_TIMESTAMP
+    front = ["run_timestamp", "level", "community_id"]
+    out = out[front + [c for c in out.columns if c not in front]].sort_values(
+        "community_id"
+    )
+    log.info(
+        "Scope profiles for %s: %d communities (%d labelled)",
+        level, len(out), int(out["labelled"].sum()),
+    )
+    scope_profile_frames.append(out)
+    return out
+
+
+def publish_person_outputs(timestamp: str) -> None:
+    """Publish person-run outputs beyond the old taxonomy_labelling tables.
+
+    Old schema: scope_community_profiles_person_{timestamp} in the person
+    dataset (all levels, one table). Run-folder schema (see the run-folder
+    layout): copies of every taxonomy and scope table for this run in the
+    run_{timestamp} dataset. Copies only — the old-schema tables stay.
+    """
+    if not PERSON_NETWORK:
+        return
+    client = bigquery.Client(project=BQ_DEST_PROJECT, location=BQ_LOCATION)
+    person_dataset = "raw_citation_network_data_person"
+
+    scope_dest = None
+    if scope_profile_frames:
+        scope = pd.concat(scope_profile_frames, ignore_index=True)
+        scope_dest = f"{person_dataset}.scope_community_profiles_person_{timestamp}"
+        pandas_gbq.to_gbq(
+            scope, scope_dest, project_id=BQ_DEST_PROJECT,
+            if_exists="replace", location=BQ_LOCATION,
+        )
+        log.info("  → BigQuery: %s (%d rows)", scope_dest, len(scope))
+
+    run_dataset = f"{BQ_DEST_PROJECT}.run_{timestamp}"
+    ds = bigquery.Dataset(run_dataset)
+    ds.location = BQ_LOCATION
+    client.create_dataset(ds, exists_ok=True)
+    copies = []
+    for level in _levels_for_run():
+        copies += [
+            (f"{BQ_LABEL_DATASET}.cluster_labels_{level}_{timestamp}",
+             f"taxonomy_cluster_labels_{level}"),
+            (f"{BQ_LABEL_DATASET}.cluster_taxonomy_labels_{level}_{timestamp}",
+             f"taxonomy_cluster_taxonomy_labels_{level}"),
+            (f"{BQ_LABEL_DATASET}.cluster_l2_topics_{level}_{timestamp}",
+             f"taxonomy_l2_topics_{level}"),
+        ]
+    if scope_dest:
+        copies.append((scope_dest, "scope_community_profiles"))
+    for src_name, dest_name in copies:
+        src = f"{BQ_DEST_PROJECT}.{src_name}"
+        try:
+            client.get_table(src)
+        except Exception:
+            log.warning("Run-folder copy skipped, source missing: %s", src)
+            continue
+        dest = f"{run_dataset}.{dest_name}"
+        job = client.copy_table(
+            src, dest,
+            job_config=bigquery.CopyJobConfig(
+                write_disposition=bigquery.WriteDisposition.WRITE_TRUNCATE
+            ),
+        )
+        job.result()
+        log.info("  → run folder: %s", dest)
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -1872,9 +2120,12 @@ def run_one_level(level: str, timestamp: str) -> pd.DataFrame:
     df_l2_counts = pull_taxonomy_scores(level)
     build_profiles(community_ids, fetch_pub_year_counts(level), totals)
     aggregate_to_higher_levels(df_l2_counts)
-    build_all_briefs(community_ids)
-    llm_results = run_llm_for_all(community_ids)
-    df_out = flatten_results(llm_results, community_ids)
+    if NAMING_MODE == "deterministic":
+        df_out = build_deterministic_results(community_ids)
+    else:
+        build_all_briefs(community_ids)
+        llm_results = run_llm_for_all(community_ids)
+        df_out = flatten_results(llm_results, community_ids)
 
     dashboard = export_dashboard_labels(df_out, level)
     l2_topics = export_l2_topics(level)
@@ -1887,6 +2138,11 @@ def run_one_level(level: str, timestamp: str) -> pd.DataFrame:
             "BigQuery upload for %s failed",
             level,
         )
+    if PERSON_NETWORK:
+        try:
+            build_scope_community_profiles(level, totals, dashboard, l2_topics)
+        except Exception:
+            log.exception("Scope community profiles for %s failed", level)
     return df_out
 
 
@@ -1943,6 +2199,11 @@ def main(timestamp: str | None = None):
     log.info("Log file: %s", log_path)
     levels = _levels_for_run()
     log.info("Cluster levels: %s", ", ".join(levels))
+    if NAMING_MODE not in ("llm", "deterministic"):
+        raise ValueError(
+            f"Unknown TAXONOMY_NAMING_MODE {NAMING_MODE!r}; expected llm or deterministic"
+        )
+    log.info("Naming mode: %s", NAMING_MODE)
     log.info("=" * 60)
 
     init_clients()
@@ -1961,6 +2222,12 @@ def main(timestamp: str | None = None):
             )
 
     df_out = pd.concat(parts, ignore_index=True) if parts else pd.DataFrame()
+
+    if PERSON_NETWORK:
+        try:
+            publish_person_outputs(timestamp)
+        except Exception:
+            log.exception("Publishing person-run scope/run-folder outputs failed")
 
     log.info("=" * 60)
     log.info("Summary")
