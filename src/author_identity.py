@@ -18,6 +18,10 @@ Usage
 `--timestamp` limits the name search to one person-network run. The paper
 counts, citations, and coauthors are then read from the full AIRAK career,
 not only the papers that fell inside that network.
+
+`--all` also writes the merged groups to BigQuery raw:
+``raw_citation_network_data_person.author_disambiguation_person_{timestamp}``
+(one row per merged AuthorId). `--name` and `--self-check` write nothing.
 """
 
 from __future__ import annotations
@@ -1041,10 +1045,14 @@ def _fetch_network(
     return people
 
 
-def report_merges(
+def merged_groups(
     people: dict[str, tuple[list[AuthorProfile], dict[tuple[int, int], PairEvidence]]],
-) -> None:
-    """Print only the groups the rules collapse into one person."""
+) -> tuple[list[tuple[str, list[int], dict[int, AuthorProfile], list[str]]], list[tuple[str, int, int]], int]:
+    """Groups the rules collapse into one person, sorted for stable output.
+
+    Returns (merged_rows, conflict_rows, names_with_a_merge). Each merged row
+    is (display name, member AuthorIds, profiles by id, pair reasons).
+    """
     merged_rows = []
     conflict_rows = []
     names_with_a_merge = 0
@@ -1077,6 +1085,14 @@ def report_merges(
             conflict_rows.append((display, left, right))
 
     merged_rows.sort(key=lambda item: (item[0].lower(), -len(item[1]), item[1][0]))
+    return merged_rows, conflict_rows, names_with_a_merge
+
+
+def report_merges(
+    people: dict[str, tuple[list[AuthorProfile], dict[tuple[int, int], PairEvidence]]],
+) -> list[tuple[str, list[int], dict[int, AuthorProfile], list[str]]]:
+    """Print only the groups the rules collapse into one person."""
+    merged_rows, conflict_rows, names_with_a_merge = merged_groups(people)
     author_ids = {author_id for _name, members, _by_id, _reasons in merged_rows for author_id in members}
     print(
         f"\n{len(people):,} repeated names, {names_with_a_merge:,} contain a merge, "
@@ -1101,6 +1117,77 @@ def report_merges(
         print(f"\nConflicts: {len(conflict_rows)}")
         for display, left, right in conflict_rows:
             print(f"  {display}: {left} / {right}")
+    return merged_rows
+
+
+DISAMBIGUATION_FIELDS = [
+    ("run_timestamp", "STRING", "REQUIRED"),
+    ("group_id", "INT64", "REQUIRED"),
+    ("name", "STRING", "NULLABLE"),
+    ("author_id", "INT64", "REQUIRED"),
+    ("n_papers", "INT64", "NULLABLE"),
+    ("year_min", "INT64", "NULLABLE"),
+    ("year_max", "INT64", "NULLABLE"),
+    ("orcid", "STRING", "NULLABLE"),
+    ("n_coauthors", "INT64", "NULLABLE"),
+    ("group_size", "INT64", "NULLABLE"),
+    ("merge_reasons", "STRING", "NULLABLE"),
+]
+
+
+def write_merged_groups(
+    timestamp: str,
+    merged_rows: list[tuple[str, list[int], dict[int, AuthorProfile], list[str]]],
+    client=None,
+) -> str:
+    """Write merged groups to the raw person dataset, one row per AuthorId.
+
+    Destination: raw_citation_network_data_person.author_disambiguation_person_{timestamp}.
+    Only that run's table is written (WRITE_TRUNCATE on the load); no other
+    table is touched. Returns the fully-qualified destination.
+    """
+    if not re.fullmatch(r"\d{8}_\d{6}", timestamp or ""):
+        raise SystemExit(f"timestamp must look like YYYYMMDD_HHMMSS, got {timestamp!r}")
+    dest = f"{PERSON_DATASET}.author_disambiguation_person_{timestamp}"
+    rows = []
+    for group_id, (display, members, by_id, reasons) in enumerate(
+        merged_rows, start=1
+    ):
+        joined_reasons = "; ".join(reasons)
+        for author_id in members:
+            profile = by_id[author_id]
+            rows.append(
+                {
+                    "run_timestamp": timestamp,
+                    "group_id": group_id,
+                    "name": display,
+                    "author_id": int(author_id),
+                    "n_papers": int(profile.n_papers),
+                    "year_min": profile.year_min,
+                    "year_max": profile.year_max,
+                    "orcid": ", ".join(sorted(profile.orcids)),
+                    "n_coauthors": int(profile.n_coauthors),
+                    "group_size": len(members),
+                    "merge_reasons": joined_reasons,
+                }
+            )
+    bq = client or bigquery.Client(project=BQ_READ_PROJECT, location="EU")
+    schema = [
+        bigquery.SchemaField(name, typ, mode=mode)
+        for name, typ, mode in DISAMBIGUATION_FIELDS
+    ]
+    job_config = bigquery.LoadJobConfig(
+        schema=schema,
+        write_disposition=bigquery.WriteDisposition.WRITE_TRUNCATE,
+        source_format=bigquery.SourceFormat.NEWLINE_DELIMITED_JSON,
+    )
+    job = bq.load_table_from_json(rows, dest, job_config=job_config)
+    job.result()
+    print(
+        f"\nWrote {len(rows):,} AuthorIds in {len(merged_rows):,} merged groups to {dest}",
+        flush=True,
+    )
+    return dest
 
 
 def main() -> None:
@@ -1111,7 +1198,11 @@ def main() -> None:
     parser.add_argument(
         "--all",
         action="store_true",
-        help="Score every repeated name in the person-network run.",
+        help=(
+            "Score every repeated name in the person-network run, print the "
+            "merged groups, and write them to "
+            "raw_citation_network_data_person.author_disambiguation_person_<timestamp>."
+        ),
     )
     args = parser.parse_args()
     self_check()
@@ -1120,7 +1211,8 @@ def main() -> None:
     if args.all:
         if not args.timestamp:
             raise SystemExit("Pass --timestamp with --all.")
-        report_merges(_fetch_network(args.timestamp))
+        groups = report_merges(_fetch_network(args.timestamp))
+        write_merged_groups(args.timestamp, groups)
         return
     if not args.name or not args.timestamp:
         raise SystemExit("Pass --name and --timestamp, --all and --timestamp, or --self-check.")

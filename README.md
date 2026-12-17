@@ -53,6 +53,10 @@ Default path (no flags) builds a **new network**, then runs Leiden, taxonomy nam
 | + GT overlay map | `python main.py -t 20260721_122750 --skip-leiden --gt --html` |
 | Export with fixed timestamp | `python main.py --export -t 20260828_120000 --start-year 2023 --end-year 2026` |
 | Skip some steps | `python main.py -t 20260721_122750 --skip-leiden --skip-taxonomy` |
+| Person run (export + disambiguation) | `python main.py --network-entity person` |
+| Paper + person at the same time | `python main.py --network-entity both` |
+
+`--network-entity both` launches the paper and person pipelines concurrently as two child processes under one shared run id. With no `-t`, both branches export their networks; paper writes to `raw_citation_network_data` and `leiden_output`, person to `raw_citation_network_data_person` (including author disambiguation). A failure in either branch fails the combined run.
 
 ```text
 [export]  ->  [leiden]  ->  taxonomy_naming  ->  build_unified_dashboard  ->  opportunities  ->  [--gt]  ->  clean_data_push (last)
@@ -212,8 +216,8 @@ python src/clean_data_push.py --timestamp 20260721_122750
 | `RUN_TIMESTAMP` | — | BigQuery run id (or pass `-t`) |
 | `CLUSTER_LEVEL` | `macro` | Cluster level for dashboards |
 | `JOURNALS` | (8 test journals in `main.py`) | Comma-separated journal names |
-| `START_YEAR` / `END_YEAR` | `2023` / `2026` | Export year window |
-| `NETWORK_MODE` | `full` | `ego` / `full` / `global` |
+| `START_YEAR` / `END_YEAR` | current year − 5 / current year | Export year window (rolling 5-year gap from `main.py`; the export scripts keep their own fallbacks when run standalone) |
+| `NETWORK_MODE` | `global` | `ego` / `full` / `global` (`main.py` default is `global`: no journal filter) |
 | `PRIMARY_COVERAGE` | `0.8` | Share of papers defining primary clusters |
 | `SCOPE_LLM_BORDERLINE_ENABLED` | `1` | LLM borderline communities |
 | `SCOPE_HARD_NEGATIVES_ENABLED` | `1` | Title hard-negative OOS rules |

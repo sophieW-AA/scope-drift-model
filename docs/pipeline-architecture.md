@@ -72,7 +72,9 @@ Its market phase is deliberately independent of the export corpus:
 
 `cwts_export.py` remains Frontiers-seeded because Leiden needs a relevant citation neighbourhood for scope analysis. Counts from that ego network are never labelled or used as global market volume.
 
-A person run is a separate path. `--network-entity person` builds an author citation network, runs Leiden, then labels the author communities deterministically (no LLM) and builds scope community profiles. It does not build dashboards or run the clean data push. See [Person network](#person-network).
+A person run is a separate path. `--network-entity person` builds an author citation network, runs Leiden, labels the author communities deterministically (no LLM), builds scope community profiles, and runs author disambiguation (`src/author_identity.py --all`) on every person run. It does not build dashboards, run opportunities, or run the clean data push. See [Person network](#person-network).
+
+`--network-entity both` runs the paper and person pipelines **at the same time**: `main.py` launches two child processes (one per entity) under one shared run id and waits for both; a failure in either fails the whole run. With no timestamp, both children export their networks by default. All outputs write to BigQuery — paper to `raw_citation_network_data` plus `leiden_output`, person to `raw_citation_network_data_person`. Leiden temp files and taxonomy logs are per-entity, so the concurrent branches cannot overwrite each other.
 
 ---
 
@@ -237,14 +239,14 @@ python main.py --network-entity person -t 20261016_120000
 
 ## Person network
 
-`--network-entity person` on `main.py` runs [src/person_network_export.py](../src/person_network_export.py), then Leiden, then taxonomy naming in deterministic mode (`TAXONOMY_NAMING_MODE=deterministic`, set by `run_person`). Deterministic naming reuses the person branch of `src/taxonomy_naming.py`: each author community is described by the distinct papers of its authors (`author_papers_person_{ts}`), the top Frontiers-taxonomy L1 topics of the sampled papers become the core/bleed labels, and no OpenAI call is made. Outputs land in the person raw dataset — `raw_citation_network_data_person.cluster_labels_{level}_{ts}`, `cluster_taxonomy_labels_{level}_{ts}`, `cluster_l2_topics_{level}_{ts}` — plus scope community profiles at `raw_citation_network_data_person.scope_community_profiles_person_{ts}` (one row per community and level: authors, papers, journals, year range, label). There is no separate run-folder copy dataset. `--skip-taxonomy` restores the old Leiden-only person run. The dashboard, read model, PDF, and opportunities scripts stay on the paper dataset and are not called.
+`--network-entity person` on `main.py` runs [src/person_network_export.py](../src/person_network_export.py), then Leiden, then taxonomy naming in deterministic mode (`TAXONOMY_NAMING_MODE=deterministic`, set by `run_person`). Deterministic naming reuses the person branch of `src/taxonomy_naming.py`: each author community is described by the distinct papers of its authors (`author_papers_person_{ts}`), the top Frontiers-taxonomy L1 topics of the sampled papers become the core/bleed labels, and no OpenAI call is made. Outputs land in the person raw dataset — `raw_citation_network_data_person.cluster_labels_{level}_{ts}`, `cluster_taxonomy_labels_{level}_{ts}`, `cluster_l2_topics_{level}_{ts}` — plus scope community profiles at `raw_citation_network_data_person.scope_community_profiles_person_{ts}` (one row per community and level: authors, papers, journals, year range, label). There is no separate run-folder copy dataset. `--skip-taxonomy` restores the old Leiden-only person run. Every person run then runs disambiguation (`src/author_identity.py --all --timestamp {ts}`; skip with `--skip-disambiguation`), which groups same-name AuthorIds into people, prints the merged groups, and writes them to `raw_citation_network_data_person.author_disambiguation_person_{ts}` (one row per merged AuthorId: `run_timestamp`, `group_id`, `name`, `author_id`, `n_papers`, years, `orcid`, `n_coauthors`, `group_size`, `merge_reasons`). The dashboard, clean data push, and opportunities steps stay on the paper branch and are not called.
 
 Nodes are AIRAK authors (`Author.AuthorId`). Papers are not nodes. An edge exists when a paper by author A cites a paper by author B. Both papers have to be published in `START_YEAR`–`END_YEAR`.
 
 | `NETWORK_MODE` | Who gets in |
 |---|---|
-| `journal_window` | Both papers are also in `JOURNAL_IDS`. This is the person default when `--network-mode` is omitted. |
-| `global` | No journal filter. Every citation whose two papers fall in the year window. Pass `--network-mode global`. |
+| `journal_window` | Both papers are also in `JOURNAL_IDS`. Selected when `--network-mode full` is passed. |
+| `global` | No journal filter. Every citation whose two papers fall in the year window. This is the default when `--network-mode` is omitted. |
 | `seed` | An induced citation neighbourhood around papers by `PERSON_SEED_AUTHOR_IDS`, expanded by `PERSON_CITATION_HOPS`. `main.py` selects this mode when `--person-seed-author-ids` is passed. `--person-seed-all-years` keeps every paper by those authors and does not apply the year window to the hops. |
 | `country` | Same hop expansion, starting from papers whose `PublicationAuthor.OrganizationId` is in a country listed by `--person-seed-countries` (ISO alpha-3, for example `BEL,USA,ESP,ITA`). Each hop adds papers cited by the current set and papers that cite it. |
 

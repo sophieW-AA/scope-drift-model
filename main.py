@@ -115,24 +115,34 @@ def parse_args() -> argparse.Namespace:
         default="",
         help="Text file of journal names, one per line. Overrides --journals.",
     )
-    p.add_argument("--start-year", default="2023", help="Used with --export.")
+    p.add_argument(
+        "--start-year",
+        default="",
+        help=(
+            "First publication year. Used with --export. "
+            "Default: 5 years before the current year (rolling)."
+        ),
+    )
     p.add_argument(
         "--end-year",
         default="",
         help=(
-            "Last publication year. Export defaults to 2026 when this is omitted. "
+            "Last publication year. Export defaults to the current year "
+            "when this is omitted (rolling, 5 years after --start-year). "
             "Citation enrichment defaults to the source run's end year, and this "
             "flag is how you extend that year."
         ),
     )
     p.add_argument(
         "--network-mode",
-        default="full",
+        default="global",
         choices=["ego", "full", "global"],
         help=(
-            "Paper export: ego, full, or global. "
-            "Person export: pass global for every citation in the year window. "
-            "Omitting it on a person run keeps the Frontiers journal window."
+            "Network mode (default: global — every citation in the year "
+            "window, no journal filter). Paper export also accepts ego and "
+            "full (full seeds from Frontiers journals and expands to related "
+            "journals). Person export: global for every citation in the year "
+            "window; pass full for the Frontiers journal window."
         ),
     )
     p.add_argument(
@@ -183,11 +193,14 @@ def parse_args() -> argparse.Namespace:
     p.add_argument(
         "--network-entity",
         default="paper",
-        choices=["paper", "person"],
+        choices=["paper", "person", "both"],
         help=(
             "paper uses the paper Leiden block. "
             "person uses the person Leiden block, then deterministic taxonomy "
-            "labelling and scope community profiles (no LLM)."
+            "labelling and scope community profiles (no LLM). "
+            "both runs the paper and person pipelines at the same time, as two "
+            "child processes under one run id; each exports by default when no "
+            "timestamp is given, and all outputs write to BigQuery."
         ),
     )
 
@@ -247,6 +260,11 @@ def parse_args() -> argparse.Namespace:
         "--skip-opportunities",
         action="store_true",
         help="Skip the journal-opportunities step (runs by default after the clean data push).",
+    )
+    p.add_argument(
+        "--skip-disambiguation",
+        action="store_true",
+        help="Person runs only: skip author disambiguation (runs by default on every person run).",
     )
     p.add_argument(
         "--html",
@@ -354,7 +372,7 @@ def run_person(args: argparse.Namespace, env: dict[str, str], timestamp: str) ->
         )
     env["PERSON_AUTHOR_ROLES"] = "first_last" if args.first_last_only else "all"
     env["START_YEAR"] = args.start_year
-    env["END_YEAR"] = args.end_year
+    env["END_YEAR"] = args.end_year or str(datetime.now().year)
     env["RUN_TIMESTAMP"] = timestamp
     env["BQ_PROJECT"] = "ocean-tech-adv-analytics-c-tfs"
 
@@ -370,13 +388,19 @@ def run_person(args: argparse.Namespace, env: dict[str, str], timestamp: str) ->
             print("Years:        all papers by the seed authors, then the citation steps")
             print(f"Decay year:   {args.end_year}")
     if not (env["NETWORK_MODE"] == "seed" and args.person_seed_all_years):
-        print(f"Years:        {args.start_year}-{args.end_year}")
+        print(f"Years:        {args.start_year}-{env['END_YEAR']}")
     print(f"RUN_TIMESTAMP={timestamp}")
     print("Dataset:      ocean-tech-adv-analytics-c-tfs.raw_citation_network_data_person")
-    if not args.export and args.skip_leiden and args.skip_taxonomy:
+    if (
+        not args.export
+        and args.skip_leiden
+        and args.skip_taxonomy
+        and args.skip_disambiguation
+    ):
         raise SystemExit(
             "Nothing to do: pass --export, or drop --skip-leiden to cluster an existing person export, "
-            "or drop --skip-taxonomy to label an existing classification."
+            "or drop --skip-taxonomy to label an existing classification, "
+            "or drop --skip-disambiguation to disambiguate an existing person run."
         )
 
     if args.export:
@@ -387,9 +411,8 @@ def run_person(args: argparse.Namespace, env: dict[str, str], timestamp: str) ->
     if not args.skip_taxonomy:
         # Deterministic taxonomy labelling of the author communities (top
         # Frontiers-taxonomy topics of each community's papers; no LLM), plus
-        # scope community profiles. taxonomy_naming also copies both into the
-        # run_{timestamp} dataset. --skip-taxonomy keeps the old Leiden-only
-        # behaviour.
+        # scope community profiles, all in the person raw dataset.
+        # --skip-taxonomy keeps the old Leiden-only behaviour.
         env["TAXONOMY_NAMING_MODE"] = "deterministic"
         run_step(
             "taxonomy-person",
@@ -398,11 +421,81 @@ def run_person(args: argparse.Namespace, env: dict[str, str], timestamp: str) ->
             extra_args=[timestamp],
         )
 
+    if not args.skip_disambiguation:
+        # Every person run: group same-name AuthorIds into people. Reads this
+        # run's person tables plus AIRAK, prints the merged groups, and
+        # writes them to the raw person dataset.
+        run_step(
+            "disambiguation",
+            REPO / "src" / "author_identity.py",
+            env,
+            extra_args=["--all", "--timestamp", timestamp],
+        )
+
     print(f"\nPerson network finished for RUN_TIMESTAMP={timestamp}")
     print(f"  Clusters: classification_raw_person_{timestamp}")
     if not args.skip_taxonomy:
         print(f"  Taxonomy: raw_citation_network_data_person.cluster_labels_micro/meso/macro_{timestamp}")
         print(f"  Scope:    raw_citation_network_data_person.scope_community_profiles_person_{timestamp}")
+    if not args.skip_disambiguation:
+        print(f"  Disambiguation: raw_citation_network_data_person.author_disambiguation_person_{timestamp}")
+
+
+def _child_argv(entity: str, timestamp: str, force_export: bool) -> list[str]:
+    """This run's arguments with the entity swapped and the run id pinned."""
+    argv: list[str] = []
+    tokens = sys.argv[1:]
+    index = 0
+    while index < len(tokens):
+        token = tokens[index]
+        if token == "--network-entity":
+            index += 2
+            continue
+        if token.startswith("--network-entity="):
+            index += 1
+            continue
+        if token in ("-t", "--timestamp"):
+            index += 2
+            continue
+        if token.startswith("--timestamp="):
+            index += 1
+            continue
+        argv.append(token)
+        index += 1
+    argv += ["--network-entity", entity, "-t", timestamp]
+    if force_export and "--export" not in argv:
+        argv.append("--export")
+    return argv
+
+
+def run_both(args: argparse.Namespace, timestamp: str) -> None:
+    """Run paper and person at the same time, under one run id.
+
+    Two child processes, so each branch keeps its own step order; they are
+    independent (different BigQuery datasets, and the Leiden/taxonomy temp
+    and log files are per-entity). Both export when this run exported.
+    A failure in either branch fails the whole run once both have finished.
+    """
+    print("Mode:         paper + person (concurrent)")
+    print(f"RUN_TIMESTAMP={timestamp} (shared by both branches)")
+    print("Paper:        raw_citation_network_data -> leiden_output")
+    print("Person:       raw_citation_network_data_person (+ disambiguation)")
+
+    processes = {}
+    for entity in ("paper", "person"):
+        cmd = [
+            sys.executable,
+            str(Path(__file__).resolve()),
+            *_child_argv(entity, timestamp, args.export),
+        ]
+        print(f"\n[{entity}] {' '.join(cmd)}\n", flush=True)
+        processes[entity] = subprocess.Popen(cmd, cwd=str(REPO))
+
+    codes = {entity: proc.wait() for entity, proc in processes.items()}
+    failed = {entity: code for entity, code in codes.items() if code != 0}
+    if failed:
+        raise SystemExit(f"both-mode run failed: {failed} (run id {timestamp})")
+    print(f"\nBoth branches finished for RUN_TIMESTAMP={timestamp}")
 
 
 def main() -> None:
@@ -415,6 +508,14 @@ def main() -> None:
         # Default run: a fresh network export under a new run id.
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         args.export = True
+
+    # Rolling 5-year window by default: current year back 5 years.
+    # (Citation enrichment keeps an empty --end-year: it means "the source
+    # run's end year", so don't fill it in there.)
+    if not args.start_year:
+        args.start_year = str(datetime.now().year - 5)
+    if not args.end_year and not args.citation_enrichment:
+        args.end_year = str(datetime.now().year)
 
     citation_dest = ""
     if args.citation_enrichment:
@@ -432,6 +533,9 @@ def main() -> None:
             )
 
     env = base_env(args, timestamp)
+    if args.network_entity == "both":
+        run_both(args, timestamp)
+        return
     if args.network_entity == "person":
         run_person(args, env, timestamp)
         return
@@ -474,7 +578,7 @@ def main() -> None:
     if args.export:
         export_env = env.copy()
         export_env["START_YEAR"] = args.start_year
-        export_env["END_YEAR"] = args.end_year or "2026"
+        export_env["END_YEAR"] = args.end_year or str(datetime.now().year)
         export_env["NETWORK_MODE"] = args.network_mode
         export_env["RUN_TIMESTAMP"] = timestamp
         run_step("export", REPO / "src" / "cwts_export.py", export_env)

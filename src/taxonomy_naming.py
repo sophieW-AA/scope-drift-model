@@ -72,9 +72,14 @@ log = logging.getLogger(__name__)
 
 
 def setup_logging(run_timestamp: str) -> Path:
-    """Log to console and scope_drift_outputs/logs/taxonomy_naming_{timestamp}.log."""
+    """Log to console and a per-entity taxonomy_naming log file."""
     LOG_DIR.mkdir(parents=True, exist_ok=True)
-    log_path = LOG_DIR / f"taxonomy_naming_{run_timestamp}.log"
+    entity = (
+        "person"
+        if (os.environ.get("NETWORK_ENTITY") or "").strip().lower() == "person"
+        else "paper"
+    )
+    log_path = LOG_DIR / f"taxonomy_naming_{entity}_{run_timestamp}.log"
 
     # Windows consoles / redirected pipes default to cp1252, which cannot encode
     # the arrows and box characters used in log messages.

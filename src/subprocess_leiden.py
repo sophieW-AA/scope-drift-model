@@ -86,7 +86,7 @@ logging.basicConfig(
     format="%(asctime)s [%(levelname)s] %(message)s",
     handlers=[
         logging.FileHandler(
-            LOG_DIR / f"subprocess_leiden_{run_timestamp}.log",
+            LOG_DIR / f"subprocess_leiden_{run_type}_{run_timestamp}.log",
             mode="w",
             encoding="utf-8",
         ),
@@ -137,10 +137,13 @@ cit_links_df = client.query(
 log.info("cit_links_df loaded successfully")
 
 # --- Plain text files for the CWTS jar (cleaned up after upload) ---
-os.makedirs("leiden_input", exist_ok=True)
-pubs_path = os.path.join("leiden_input", "pubs.txt")
-cit_links_path = os.path.join("leiden_input", "cit_links.txt")
-classification_path = os.path.join("leiden_input", "classification.txt")
+# Per-entity, per-run directory: a paper and a person Leiden can then run
+# at the same time under one run id without overwriting each other.
+INPUT_DIR = f"leiden_input_{run_type}_{run_timestamp}"
+os.makedirs(INPUT_DIR, exist_ok=True)
+pubs_path = os.path.join(INPUT_DIR, "pubs.txt")
+cit_links_path = os.path.join(INPUT_DIR, "cit_links.txt")
+classification_path = os.path.join(INPUT_DIR, "classification.txt")
 
 pubs_df.to_csv(pubs_path, sep="\t", index=False, header=False)
 cit_links_df.to_csv(
@@ -190,7 +193,7 @@ if result.stdout:
 if result.stderr:
     log.error("stderr: %s", result.stderr)
 if result.returncode != 0:
-    shutil.rmtree("leiden_input", ignore_errors=True)
+    shutil.rmtree(INPUT_DIR, ignore_errors=True)
     raise SystemExit(f"Leiden failed with return code {result.returncode}")
 
 classification = pd.read_csv(
@@ -217,6 +220,6 @@ pandas_gbq.to_gbq(
 )
 print(f"  → BigQuery: {BQ_DATASET}.{class_table}")
 
-shutil.rmtree("leiden_input", ignore_errors=True)
+shutil.rmtree(INPUT_DIR, ignore_errors=True)
 log.info("leiden_input files removed")
 log.info("Script finished successfully")
