@@ -24,9 +24,10 @@ Usage:
     CLI also reads env RUN_TIMESTAMP (same as cwts_export / dashboards).
 
 Output:
-    BigQuery ocean-tech-adv-analytics-c-tfs.taxonomy_labelling.cluster_labels_{level}_{timestamp}
+    BigQuery ocean-tech-adv-analytics-c-tfs.raw_citation_network_data.cluster_labels_{level}_{timestamp}
         one row per cluster; cluster_id = classification_raw_{timestamp}.{level}
-    BigQuery ocean-tech-adv-analytics-c-tfs.taxonomy_labelling.cluster_taxonomy_labels_{level}_{timestamp}
+        (person runs: raw_citation_network_data_person instead of the paper raw dataset)
+    BigQuery ocean-tech-adv-analytics-c-tfs.raw_citation_network_data.cluster_taxonomy_labels_{level}_{timestamp}
     Log: C:\\Users\\sophie.wilson\\Documents\\scope_drift_outputs\\logs\\taxonomy_naming_{timestamp}.log
 """
 
@@ -122,10 +123,13 @@ TBL_AUTHOR_PAPERS = None  # Set in main() for a person network
 PERSON_NETWORK = False
 RUN_TIMESTAMP = os.environ.get("RUN_TIMESTAMP", "")
 
-# Taxonomy labels land in a dedicated dataset; cluster_id joins
-# classification_raw_{ts}.{macro|meso|micro} from the scope-drift run.
+# Taxonomy labels land in the run's raw dataset, next to the classification
+# they join: raw_citation_network_data (paper) or
+# raw_citation_network_data_person (person, switched in main()).
+# BQ_LABEL_DATASET is an explicit override only; readers fall back to the
+# legacy taxonomy_labelling dataset for runs published before this change.
 BQ_DEST_PROJECT = "ocean-tech-adv-analytics-c-tfs"
-BQ_LABEL_DATASET = "taxonomy_labelling"
+BQ_LABEL_DATASET = os.environ.get("BQ_LABEL_DATASET", BQ_SRC_DATASET)
 BQ_LOCATION = "EU"
 pandas_gbq.context.location = BQ_LOCATION
 
@@ -983,19 +987,16 @@ def build_scope_community_profiles(
 
 
 def publish_person_outputs(timestamp: str) -> None:
-    """Publish person-run outputs beyond the old taxonomy_labelling tables.
+    """Publish person-run scope profiles into the person raw dataset.
 
-    Old schema: scope_community_profiles_person_{timestamp} in the person
-    dataset (all levels, one table). Run-folder schema (see the run-folder
-    layout): copies of every taxonomy and scope table for this run in the
-    run_{timestamp} dataset. Copies only — the old-schema tables stay.
+    scope_community_profiles_person_{timestamp} (all levels, one table).
+    Labels already land in the same raw dataset via BQ_LABEL_DATASET; there
+    is no separate run_{timestamp} copy dataset any more.
     """
     if not PERSON_NETWORK:
         return
-    client = bigquery.Client(project=BQ_DEST_PROJECT, location=BQ_LOCATION)
     person_dataset = "raw_citation_network_data_person"
 
-    scope_dest = None
     if scope_profile_frames:
         scope = pd.concat(scope_profile_frames, ignore_index=True)
         scope_dest = f"{person_dataset}.scope_community_profiles_person_{timestamp}"
@@ -1004,39 +1005,6 @@ def publish_person_outputs(timestamp: str) -> None:
             if_exists="replace", location=BQ_LOCATION,
         )
         log.info("  → BigQuery: %s (%d rows)", scope_dest, len(scope))
-
-    run_dataset = f"{BQ_DEST_PROJECT}.run_{timestamp}"
-    ds = bigquery.Dataset(run_dataset)
-    ds.location = BQ_LOCATION
-    client.create_dataset(ds, exists_ok=True)
-    copies = []
-    for level in _levels_for_run():
-        copies += [
-            (f"{BQ_LABEL_DATASET}.cluster_labels_{level}_{timestamp}",
-             f"taxonomy_cluster_labels_{level}"),
-            (f"{BQ_LABEL_DATASET}.cluster_taxonomy_labels_{level}_{timestamp}",
-             f"taxonomy_cluster_taxonomy_labels_{level}"),
-            (f"{BQ_LABEL_DATASET}.cluster_l2_topics_{level}_{timestamp}",
-             f"taxonomy_l2_topics_{level}"),
-        ]
-    if scope_dest:
-        copies.append((scope_dest, "scope_community_profiles"))
-    for src_name, dest_name in copies:
-        src = f"{BQ_DEST_PROJECT}.{src_name}"
-        try:
-            client.get_table(src)
-        except Exception:
-            log.warning("Run-folder copy skipped, source missing: %s", src)
-            continue
-        dest = f"{run_dataset}.{dest_name}"
-        job = client.copy_table(
-            src, dest,
-            job_config=bigquery.CopyJobConfig(
-                write_disposition=bigquery.WriteDisposition.WRITE_TRUNCATE
-            ),
-        )
-        job.result()
-        log.info("  → run folder: %s", dest)
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -1985,7 +1953,7 @@ def attach_l2_to_dashboard(
 
 
 def ensure_label_dataset() -> None:
-    """Create taxonomy_labelling in EU if it does not exist."""
+    """Create the raw label dataset in EU if it does not exist."""
     from google.cloud.exceptions import NotFound
 
     client = bigquery.Client(project=BQ_DEST_PROJECT, location=BQ_LOCATION)
@@ -2006,7 +1974,7 @@ def upload_labels_to_bigquery(
     run_timestamp: str,
     l2_topics: pd.DataFrame | None = None,
 ) -> None:
-    """Write labels to taxonomy_labelling; cluster_id joins classification_raw_{ts}.{level}."""
+    """Write labels to the raw dataset; cluster_id joins classification_raw_{ts}.{level}."""
     pandas_gbq.context.location = BQ_LOCATION
     ensure_label_dataset()
 
@@ -2156,7 +2124,7 @@ def main(timestamp: str | None = None):
             taxonomy_naming.RUN_TIMESTAMP or env RUN_TIMESTAMP.
     """
     global TBL_CLASSIF, TBL_PUB_META, TBL_AUTHOR_PAPERS, PERSON_NETWORK
-    global RUN_TIMESTAMP, LEIDEN_ONLY_SQL
+    global RUN_TIMESTAMP, LEIDEN_ONLY_SQL, BQ_LABEL_DATASET
 
     timestamp = resolve_timestamp(timestamp)
     RUN_TIMESTAMP = timestamp
@@ -2167,6 +2135,8 @@ def main(timestamp: str | None = None):
     PERSON_NETWORK = os.environ.get("NETWORK_ENTITY", "").strip().lower() == "person"
     if PERSON_NETWORK:
         person_dataset = "raw_citation_network_data_person"
+        if "BQ_LABEL_DATASET" not in os.environ:
+            BQ_LABEL_DATASET = person_dataset
         TBL_CLASSIF = (
             f"{BQ_SRC_PROJECT}.{person_dataset}.classification_raw_person_{timestamp}"
         )

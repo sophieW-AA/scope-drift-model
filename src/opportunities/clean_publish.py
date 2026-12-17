@@ -1,12 +1,12 @@
 """Publish the stakeholder opportunity tables.
 
-Dataset ``opportunity_clean`` holds two stable tables, ``runs`` and
-``subfields``. ``run_timestamp`` is the citation-network run, the same id
-carried on ``leiden_output``.
+The raw dataset (``config.BQ_CLEAN_DATASET``) holds two stable tables,
+``runs`` and ``subfields``. ``run_timestamp`` is the citation-network run,
+the same id carried on ``leiden_output``.
 
 Publishing inserts rows for a run that is not already there. It does not
 delete, replace, or update existing BigQuery data, including rows already
-stored in ``opportunity_clean``.
+stored in those tables.
 """
 
 from __future__ import annotations
@@ -97,13 +97,15 @@ def _refuse(sql: str) -> None:
         raise RuntimeError("Refusing a statement that could delete or replace data.")
     writes = re.search(r"\b(insert\s+into|create\s+table)\b", sql, re.IGNORECASE)
     if writes and CLEAN_DATASET not in sql:
-        raise RuntimeError("Refusing a write that does not target opportunity_clean.")
+        raise RuntimeError(
+            f"Refusing a write that does not target {CLEAN_DATASET}."
+        )
     if re.search(
-        r"insert\s+into\s+`[^`]*(opportunity_mapping|raw_citation|taxonomy_labelling|leiden_output)\.",
+        r"insert\s+into\s+`[^`]*leiden_output\.",
         sql,
         re.IGNORECASE,
     ):
-        raise RuntimeError("Refusing a write aimed at an existing dataset.")
+        raise RuntimeError("Refusing a write aimed at leiden_output (clean_data_push only).")
 
 
 def _query(bq: bigquery.Client, sql: str, params: list | None = None) -> None:
@@ -263,7 +265,7 @@ def _append(bq: bigquery.Client, table: str, rows: list[dict[str, Any]], fields)
         raise RuntimeError(f"Refusing to append zero rows to {table}.")
     destination = _fq(table)
     if CLEAN_DATASET not in destination:
-        raise RuntimeError("Refusing a write that does not target opportunity_clean.")
+        raise RuntimeError("Refusing a write that does not target the raw stakeholder tables.")
     job_config = bigquery.LoadJobConfig(
         schema=_schema(fields),
         write_disposition=bigquery.WriteDisposition.WRITE_APPEND,
@@ -279,7 +281,7 @@ def publish_clean(
     manifest: dict,
     run_timestamp: str,
 ) -> dict[str, int]:
-    """Append one citation run to opportunity_clean. Skip a run already stored."""
+    """Append one citation run to the raw stakeholder tables. Skip a run already stored."""
     if not TS_RE.match(run_timestamp or ""):
         raise ValueError(f"run_timestamp must be YYYYMMDD_HHMMSS, got {run_timestamp!r}")
     bq = _client()
@@ -288,7 +290,7 @@ def publish_clean(
     subfields_n = run_present(bq, SUBFIELDS_TABLE, run_timestamp)
     if runs_n and subfields_n:
         log.info(
-            "opportunity_clean already has %s (%s runs, %s subfields); leaving it unchanged",
+            "raw stakeholder tables already have %s (%s runs, %s subfields); leaving it unchanged",
             run_timestamp,
             runs_n,
             subfields_n,
@@ -296,7 +298,7 @@ def publish_clean(
         return {"runs": runs_n, "subfields": subfields_n}
     if runs_n or subfields_n:
         raise RuntimeError(
-            f"opportunity_clean has a partial copy of {run_timestamp} "
+            f"raw stakeholder tables have a partial copy of {run_timestamp} "
             f"(runs={runs_n}, subfields={subfields_n}). Nothing was deleted."
         )
     subfields = [subfield_record(row, run_timestamp) for _, row in frame.iterrows()]
@@ -307,7 +309,7 @@ def publish_clean(
         "subfields": run_present(bq, SUBFIELDS_TABLE, run_timestamp),
     }
     log.info(
-        "opportunity_clean.%s %s runs, %s subfields",
+        "raw stakeholder tables (%s): %s runs, %s subfields",
         run_timestamp,
         written["runs"],
         written["subfields"],
@@ -316,7 +318,7 @@ def publish_clean(
 
 
 def copy_mapped_run(run_timestamp: str) -> dict[str, int]:
-    """Insert an existing final slate into opportunity_clean. Source tables are read only."""
+    """Insert an existing final slate into the raw stakeholder tables. Sources are read only."""
     if not TS_RE.match(run_timestamp or ""):
         raise ValueError(f"run_timestamp must be YYYYMMDD_HHMMSS, got {run_timestamp!r}")
     bq = _client()
@@ -336,11 +338,11 @@ def copy_mapped_run(run_timestamp: str) -> dict[str, int]:
     subfields_n = run_present(bq, SUBFIELDS_TABLE, run_timestamp)
     if runs_n and subfields_n:
         _assert_sources_unchanged(bq, before)
-        log.info("opportunity_clean already has %s; source tables left unchanged", run_timestamp)
+        log.info("raw stakeholder tables already have %s; source tables left unchanged", run_timestamp)
         return {"runs": runs_n, "subfields": subfields_n}
     if runs_n or subfields_n:
         raise RuntimeError(
-            f"Partial copy of {run_timestamp} in opportunity_clean "
+            f"Partial copy of {run_timestamp} in the raw stakeholder tables "
             f"(runs={runs_n}, subfields={subfields_n}). Nothing was deleted."
         )
     params = [bigquery.ScalarQueryParameter("ts", "STRING", run_timestamp)]
@@ -425,7 +427,7 @@ def copy_mapped_run(run_timestamp: str) -> dict[str, int]:
         "subfields": run_present(bq, SUBFIELDS_TABLE, run_timestamp),
     }
     log.info(
-        "Copied %s into opportunity_clean: %s runs, %s subfields. Sources unchanged: %s",
+        "Copied %s into the raw stakeholder tables: %s runs, %s subfields. Sources unchanged: %s",
         run_timestamp,
         written["runs"],
         written["subfields"],

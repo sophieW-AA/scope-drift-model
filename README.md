@@ -31,41 +31,42 @@ pip install -r requirements.txt
 # GCP auth (ADC or service account)
 $env:GOOGLE_APPLICATION_CREDENTIALS = "C:\path\to\creds.json"
 
-# Reuse an existing BigQuery run (skips cwts_export) — usual path
-python main.py --timestamp 20260721_122750
+# Default: new network, then Leiden, taxonomy, scope to BigQuery,
+# and the clean data push to leiden_output
+python main.py --start-year 2023 --end-year 2026
 
-# Or create a new network, then Leiden + the rest (Leiden is on by default)
-python main.py --export --start-year 2023 --end-year 2026
+# Reuse an existing BigQuery run (skips cwts_export)
+python main.py --timestamp 20260721_122750
 ```
 
 `main.py` loads `.env` from the repo root (e.g. `OPENAI_API_KEY` for borderline / paper LLM / taxonomy).
 
 ## How to run (`main.py`)
 
-Default path runs **Leiden** (unless `--skip-leiden`). Pass a timestamp to reuse an existing export; add `--export` for a new network.
+Default path (no flags) builds a **new network**, then runs Leiden, taxonomy naming, scope to BigQuery, opportunities, and the clean data push last. Pass a timestamp to reuse an existing export instead; add `--export` with `-t` to force a new network under that run id.
 
 | Mode | Command |
 |------|---------|
+| Default full run (new network) | `python main.py --start-year 2023 --end-year 2026` |
 | Reuse export + existing clusters | `python main.py -t 20260721_122750 --skip-leiden` |
 | Re-cluster existing export + pipeline | `python main.py --timestamp 20260721_122750` |
-| + GT overlay map | `python main.py -t 20260721_122750 --skip-leiden --gt` |
-| New export + Leiden + pipeline | `python main.py --export --start-year 2023 --end-year 2026` |
+| + GT overlay map | `python main.py -t 20260721_122750 --skip-leiden --gt --html` |
 | Export with fixed timestamp | `python main.py --export -t 20260828_120000 --start-year 2023 --end-year 2026` |
-| Skip some steps | `python main.py -t 20260721_122750 --skip-leiden --skip-taxonomy --skip-pdf` |
+| Skip some steps | `python main.py -t 20260721_122750 --skip-leiden --skip-taxonomy` |
 
 ```text
-[--export]  ->  [leiden]  ->  taxonomy_naming  ->  build_unified_dashboard  ->  read_model  ->  [--gt]  ->  PDF
+[export]  ->  [leiden]  ->  taxonomy_naming  ->  build_unified_dashboard  ->  opportunities  ->  [--gt]  ->  clean_data_push (last)
 ```
 
-- **`--export`**: runs `src/cwts_export.py` (network + weights → BigQuery).
+- **export** (default when no `-t`): runs `src/cwts_export.py` (network + weights → BigQuery).
 - **Leiden** (default): runs `src/subprocess_leiden.py` → `classification_raw_{timestamp}`. Skip with `--skip-leiden`.
-- **taxonomy**: `src/taxonomy_naming.py` uploads cluster labels to BigQuery (`taxonomy_labelling`).
-- **dashboard**: `src/build_unified_dashboard.py` (scope / drift / network maps; LLM borderline, hard-negatives, paper demotion on by default). Also writes `journal_summary_{timestamp}` next to `paper_scope_{timestamp}` in `raw_citation_network_data`.
-- **read model**: `src/read_model.py` adds `leiden_output.papers`, `communities`, and `journals`. Skip with `--skip-read-model`.
-- **`--gt`**: optional `scripts/build_gt_network_map.py` (needs local truth ODS).
-- **PDF**: `src/build_scope_drift_report_pdf.py` → `scope_drift_outputs/dashboards/Scope_Drift_Report.pdf`.
+- **taxonomy**: `src/taxonomy_naming.py` uploads cluster labels to the raw dataset (`raw_citation_network_data`).
+- **dashboard**: `src/build_unified_dashboard.py` (scope / drift / network maps; LLM borderline, hard-negatives, paper demotion on by default). Also writes `journal_summary_{timestamp}` next to `paper_scope_{timestamp}` in `raw_citation_network_data`. Scope data goes to BigQuery whether or not `--html` is set.
+- **opportunities** (default, skip with `--skip-opportunities`): after scope, `src/opportunities/run.py --run {timestamp}` runs the final OpenAlex + Leiden opportunity slate for this run, writing back into the raw dataset plus the local Excel/JSON.
+- **clean data push** (mandatory, last): `src/clean_data_push.py` generates the stakeholder tables `leiden_output.papers`, `communities`, and `journals` from the raw tables. It replaces nothing — existing clean rows for a run are left untouched — and it validates the clean columns after writing. There is no skip flag; a paper run is not finished until this succeeds.
+- **`--gt`**: optional `scripts/build_gt_network_map.py` (needs local truth ODS, and `--html`).
 
-Useful flags: `--cluster-level {micro,meso,macro}`, `--journals "..."`, `--skip-leiden`, `--skip-taxonomy`, `--skip-dashboard`, `--skip-read-model`, `--skip-pdf`. See `python main.py --help`.
+No PDFs are produced by `main.py`. Useful flags: `--cluster-level {micro,meso,macro}`, `--journals "..."`, `--skip-leiden`, `--skip-taxonomy`, `--skip-dashboard`. See `python main.py --help`.
 
 ### Partial / manual steps
 
@@ -79,9 +80,9 @@ If you prefer running pieces yourself:
    python src/cwts_export.py
    ```
 
-2. **Clusters** — `python main.py -t 20260828_120000 --skip-taxonomy --skip-dashboard --skip-pdf` (or reuse an existing `classification_raw_{timestamp}` with `--skip-leiden`).
+2. **Clusters** — `python main.py -t 20260828_120000 --skip-taxonomy --skip-dashboard` (or reuse an existing `classification_raw_{timestamp}` with `--skip-leiden`).
 
-3. **Labels + dashboards + PDF** off that timestamp:
+3. **Labels + dashboards** off that timestamp:
 
    ```powershell
    python main.py --timestamp 20260828_120000 --skip-leiden
@@ -124,7 +125,6 @@ phases and re-export commands.
 | `drift_dashboard.html` | Drift trends |
 | `network_maps.html` | Community maps + year slider |
 | `gt_network_map.html` | Ground-truth overlay (with `--gt`) |
-| `Scope_Drift_Report.pdf` | Journal Scope Drift Report |
 
 ### BigQuery uploads
 
@@ -155,16 +155,18 @@ Dashboards / taxonomy expect this table (or an older run’s equivalent) before 
 
 #### From `taxonomy_naming`
 
-Reads `classification_raw_*` + `pub_metadata_raw_*`, then uploads labels to dataset `taxonomy_labelling` (per level: macro / meso / micro). No local CSV outputs.
+Reads `classification_raw_*` + `pub_metadata_raw_*`, then uploads labels to the raw dataset `raw_citation_network_data` (per level: macro / meso / micro). No local CSV outputs.
 
 | BigQuery table |
 |----------------|
-| `taxonomy_labelling.cluster_labels_{level}_{timestamp}` |
-| `taxonomy_labelling.cluster_taxonomy_labels_{level}_{timestamp}` |
+| `raw_citation_network_data.cluster_labels_{level}_{timestamp}` |
+| `raw_citation_network_data.cluster_taxonomy_labels_{level}_{timestamp}` |
 
 Dashboards load labels from these BigQuery tables.
 
-`taxonomy_naming` also writes `taxonomy_labelling.cluster_l2_topics_{level}_{timestamp}` (top L2 topics and the L1 rollup name). The read model uses that for community names.
+`taxonomy_naming` also writes `raw_citation_network_data.cluster_l2_topics_{level}_{timestamp}` (top L2 topics and the L1 rollup name). The clean data push uses that for community names.
+
+**Dataset layout:** `leiden_output` is the only clean output dataset — its three tables are written only by `clean_data_push.py`. Everything else (network, classification, taxonomy labels, scope tables, opportunity tables) lives in the raw datasets: `raw_citation_network_data` (paper + opportunities) and `raw_citation_network_data_person` (person). Readers fall back to the legacy `taxonomy_labelling` dataset for runs published before labels moved into raw; existing BigQuery tables are not migrated by the code change.
 
 #### From the dashboard
 
@@ -183,9 +185,9 @@ Writes into `raw_citation_network_data`, every table suffixed `_{timestamp}`. HT
 | `scope_cluster_keywords` | level × keyword | paper-weighted keyword distribution |
 | `scope_run_config` | one row | scoring settings, models, hard-negative config, network totals, `run_metadata` |
 
-#### Read model (`src/read_model.py`)
+#### Clean data push (`src/clean_data_push.py`)
 
-Adds three stable tables in `leiden_output`. The network tables stay in `raw_citation_network_data`. `run_timestamp` is a column, so a run is one filter rather than a new table name. Republishing a run replaces only that run's rows in `leiden_output`.
+Generates three stable stakeholder tables in `leiden_output` from the raw tables. The network tables stay in `raw_citation_network_data`. `run_timestamp` is a column, so a run is one filter rather than a new table name. It replaces nothing: if a run already has rows in a clean table, that table is left untouched for the run; only missing tables are appended to.
 
 | Table | Grain | What it holds |
 |-------|-------|----------------|
@@ -197,10 +199,10 @@ Adds three stable tables in `leiden_output`. The network tables stay in `raw_cit
 
 Network inputs are read from `raw_citation_network_data`: `classification_raw_{timestamp}`, `pub_metadata_raw_{timestamp}`, `paper_scope_{timestamp}`, and `journal_summary_{timestamp}`. `journals` is filled only when `journal_summary_{timestamp}` is in that dataset. A missing label level is skipped; `papers` and `communities` still publish when `--skip-dashboard` is set.
 
-Backfill a finished run without re-clustering:
+Push stakeholder data for a finished run without re-clustering:
 
 ```powershell
-python src/read_model.py --timestamp 20260721_122750
+python src/clean_data_push.py --timestamp 20260721_122750
 ```
 
 ## Key environment variables

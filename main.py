@@ -1,12 +1,15 @@
 """
 Scope drift pipeline orchestrator.
 
-Default: Leiden + taxonomy + scope scoring to BigQuery + read model.
-HTML dashboards and the PDF are off unless --html is passed. Pass --timestamp
-to reuse an existing BigQuery export (or --export to build a new network first).
+Default (no flags): a new network export, then Leiden, taxonomy naming,
+scope scoring to BigQuery, the journal-opportunities mapper for that run,
+and the clean data push to leiden_output last.
+HTML dashboards are off unless --html is passed. No PDFs are produced.
+Pass --timestamp to reuse an existing BigQuery export instead of building
+a new network (or --export with -t to force a new network under that id).
 
-Optional: --export (new CWTS network), --gt (GT map). Use --skip-leiden to
-reuse an existing classification_raw_{timestamp}.
+Optional: --gt (GT map). Use --skip-leiden to reuse an existing
+classification_raw_{timestamp}.
 
 Examples:
   # Reuse export + classification (skip re-clustering)
@@ -83,9 +86,10 @@ def run_step(
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(
         description=(
-            "Run the scope-drift pipeline. "
-            "Leiden runs by default; pass --timestamp to reuse an export, "
-            "or --export for a new network. Use --skip-leiden to reuse clusters."
+            "Run the scope-drift pipeline. With no flags this builds a new "
+            "network, then Leiden, taxonomy, scope, and the clean data push. "
+            "Pass --timestamp to reuse an existing export. "
+            "Use --skip-leiden to reuse clusters."
         ),
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
@@ -95,7 +99,7 @@ def parse_args() -> argparse.Namespace:
         default=os.environ.get("RUN_TIMESTAMP", ""),
         help=(
             "BigQuery / cwts run id to build outputs from. "
-            "Required when not using --export (the usual path)."
+            "Omit it for a new network export under a fresh run id."
         ),
     )
     p.add_argument(
@@ -191,8 +195,9 @@ def parse_args() -> argparse.Namespace:
         "--export",
         action="store_true",
         help=(
-            "Run cwts_export first (slow). Without this flag, export is skipped "
-            "and --timestamp is used as-is."
+            "Run the network export first (slow). This is the default when "
+            "no --timestamp is given; with -t it forces a new network under "
+            "that run id. Without it and with -t, the existing export is reused."
         ),
     )
     p.add_argument(
@@ -239,16 +244,15 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--skip-taxonomy", action="store_true")
     p.add_argument("--skip-dashboard", action="store_true")
     p.add_argument(
-        "--html",
+        "--skip-opportunities",
         action="store_true",
-        help="Also write the HTML dashboards and the PDF. Off by default.",
+        help="Skip the journal-opportunities step (runs by default after the clean data push).",
     )
     p.add_argument(
-        "--skip-read-model",
+        "--html",
         action="store_true",
-        help="Skip publishing leiden_output.papers, communities, and journals.",
+        help="Also write the HTML dashboards. Off by default. No PDFs are produced.",
     )
-    p.add_argument("--skip-pdf", action="store_true")
     return p.parse_args()
 
 
@@ -397,9 +401,8 @@ def run_person(args: argparse.Namespace, env: dict[str, str], timestamp: str) ->
     print(f"\nPerson network finished for RUN_TIMESTAMP={timestamp}")
     print(f"  Clusters: classification_raw_person_{timestamp}")
     if not args.skip_taxonomy:
-        print(f"  Taxonomy: taxonomy_labelling.cluster_labels_micro/meso/macro_{timestamp}")
+        print(f"  Taxonomy: raw_citation_network_data_person.cluster_labels_micro/meso/macro_{timestamp}")
         print(f"  Scope:    raw_citation_network_data_person.scope_community_profiles_person_{timestamp}")
-        print(f"  Run folder copies: run_{timestamp}.taxonomy_* and .scope_community_profiles")
 
 
 def main() -> None:
@@ -408,13 +411,10 @@ def main() -> None:
     args = parse_args()
 
     timestamp = (args.timestamp or "").strip()
-    if args.export and not timestamp:
-        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     if not timestamp:
-        raise SystemExit(
-            "Pass --timestamp / -t (or set RUN_TIMESTAMP) to reuse an existing run.\n"
-            "Or pass --export to create a new run (optionally with -t)."
-        )
+        # Default run: a fresh network export under a new run id.
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        args.export = True
 
     citation_dest = ""
     if args.citation_enrichment:
@@ -542,19 +542,29 @@ def main() -> None:
     if not args.skip_dashboard:
         run_step("dashboard", REPO / "src" / "build_unified_dashboard.py", env)
 
-    if not args.skip_read_model:
+    if not args.skip_opportunities:
+        # After scope, before the clean push: the mapper reads only the raw
+        # run tables and writes back into raw, so the clean push stays last.
         run_step(
-            "read_model",
-            REPO / "src" / "read_model.py",
+            "opportunities",
+            REPO / "src" / "opportunities" / "run.py",
             env,
-            extra_args=["--timestamp", timestamp],
+            extra_args=["--run", timestamp],
         )
 
     if args.gt and args.html:
         run_step("gt_map", REPO / "scripts" / "build_gt_network_map.py", env)
 
-    if args.html and not args.skip_pdf:
-        run_step("pdf", REPO / "src" / "build_scope_drift_report_pdf.py", env)
+    # Mandatory, last: leiden_output is the clean default output.
+    # clean_data_push generates the stakeholder tables from the raw tables
+    # (append-only, replaces nothing), validates their columns, and fails
+    # the run otherwise.
+    run_step(
+        "clean_data_push",
+        REPO / "src" / "clean_data_push.py",
+        env,
+        extra_args=["--timestamp", timestamp],
+    )
 
     out = Path(r"C:\Users\sophie.wilson\Documents\scope_drift_outputs\dashboards")
     print(f"\nPipeline finished for RUN_TIMESTAMP={timestamp}")
@@ -570,13 +580,16 @@ def main() -> None:
         print(f"  Dashboards: {out / 'combined_dashboard.html'}")
     if args.gt and args.html:
         print("  GT map:     (see scripts/build_gt_network_map.py OUT_HTML)")
-    if args.html and not args.skip_pdf:
-        print(f"  PDF:        {out / 'Scope_Drift_Report.pdf'}")
-    if not args.skip_read_model:
-        read_dataset = os.environ.get("BQ_READ_DATASET", "leiden_output")
+    read_dataset = os.environ.get("BQ_READ_DATASET", "leiden_output")
+    print(
+        f"  Clean stakeholder data (from clean_data_push): {read_dataset}.papers, "
+        f"{read_dataset}.communities, {read_dataset}.journals"
+    )
+    if not args.skip_opportunities:
         print(
-            f"  Read model: {read_dataset}.papers, "
-            f"{read_dataset}.communities, {read_dataset}.journals"
+            "  Opportunities: raw_citation_network_data.final_journal_opportunities_"
+            f"{timestamp} (+ stakeholder runs/subfields rows), "
+            "Excel/JSON under scope_drift_outputs/opportunities/output"
         )
 
 

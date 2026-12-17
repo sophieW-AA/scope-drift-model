@@ -8,8 +8,8 @@ then used only to choose the action: greenfield launch, consolidation launch,
 grow an existing title, or validate/pass.
 
 This module deliberately does not consume any prior canvas or hand-exported
-CSV. It keeps the versioned result in ``opportunity_mapping`` and appends the
-stakeholder slate to ``opportunity_clean`` under the same citation-run timestamp.
+CSV. It keeps the versioned result and appends the stakeholder slate to
+the raw dataset under the same citation-run timestamp.
 """
 
 from __future__ import annotations
@@ -166,12 +166,19 @@ def discover_latest_complete_run() -> str:
     """Latest portfolio-scale run with complete meso and micro taxonomy."""
     from . import bq as bqmod
 
-    taxonomy_tables = [
-        t.table_id
-        for t in bqmod.client().list_tables(
-            f"{C.BQ_PROJECT}.{C.BQ_LABEL_DATASET}"
-        )
-    ]
+    taxonomy_tables = []
+    for label_dataset in dict.fromkeys(
+        [C.BQ_LABEL_DATASET, getattr(C, "LEGACY_LABEL_DATASET", "taxonomy_labelling")]
+    ):
+        try:
+            taxonomy_tables += [
+                t.table_id
+                for t in bqmod.client().list_tables(
+                    f"{C.BQ_PROJECT}.{label_dataset}"
+                )
+            ]
+        except Exception:
+            continue
     raw_tables = [
         t.table_id
         for t in bqmod.client().list_tables(
@@ -207,12 +214,20 @@ def discover_latest_complete_run() -> str:
         raw & metadata & scope_flags & meso_labels & micro_labels, reverse=True
     )
     for run in candidates:
-        meso = bqmod.client().get_table(
-            f"{C.BQ_PROJECT}.{C.BQ_LABEL_DATASET}.cluster_labels_meso_{run}"
-        )
-        micro = bqmod.client().get_table(
-            f"{C.BQ_PROJECT}.{C.BQ_LABEL_DATASET}.cluster_labels_micro_{run}"
-        )
+        def _label_table(level: str):
+            for label_dataset in dict.fromkeys(
+                [C.BQ_LABEL_DATASET, getattr(C, "LEGACY_LABEL_DATASET", "taxonomy_labelling")]
+            ):
+                try:
+                    return bqmod.client().get_table(
+                        f"{C.BQ_PROJECT}.{label_dataset}.cluster_labels_{level}_{run}"
+                    )
+                except Exception:
+                    continue
+            raise RuntimeError(f"no cluster_labels_{level}_{run} in raw or legacy labels")
+
+        meso = _label_table("meso")
+        micro = _label_table("micro")
         # Exclude journal-specific probes and partially named global runs.
         if meso.num_rows >= 100 and micro.num_rows >= 500:
             return run

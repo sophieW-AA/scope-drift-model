@@ -78,18 +78,26 @@ def fetch_frontiers_run_papers(
 
 
 def fetch_cluster_labels(run_timestamp: str, level: str | None = None) -> pd.DataFrame:
-    """Taxonomy labels for one cluster level from `taxonomy_labelling`.
+    """Taxonomy labels for one cluster level from the raw dataset.
 
     Handles both table layouts: the consolidated `labels_dashboard_{ts}` written
     by the current taxonomy_naming, and the older per-level
-    `cluster_labels_{level}_{ts}`.
+    `cluster_labels_{level}_{ts}`. The legacy `taxonomy_labelling` dataset is
+    tried last, for runs published before labels moved into raw.
     """
     level = _assert_level(level or C.COMMUNITY_LEVEL)
     ds = f"{C.BQ_PROJECT}.{C.BQ_LABEL_DATASET}"
-    consolidated = f"{ds}.labels_dashboard_{run_timestamp}"
-    per_level = f"{ds}.cluster_labels_{level}_{run_timestamp}"
+    candidates = []
+    for dataset in dict.fromkeys(
+        [C.BQ_LABEL_DATASET, getattr(C, "LEGACY_LABEL_DATASET", "taxonomy_labelling")]
+    ):
+        base = f"{C.BQ_PROJECT}.{dataset}"
+        candidates += [
+            (f"{base}.labels_dashboard_{run_timestamp}", True),
+            (f"{base}.cluster_labels_{level}_{run_timestamp}", False),
+        ]
     cli = client()
-    for fq, needs_filter in ((consolidated, True), (per_level, False)):
+    for fq, needs_filter in candidates:
         where = (
             f"WHERE classification_join_column = '{level}'" if needs_filter else ""
         )
@@ -166,15 +174,26 @@ def fetch_l2_topics(
         "topic_list",
         "topic_compound",
     ]
-    q = f"SELECT * FROM `{fq}`"
-    try:
-        df = client().query(q).to_dataframe()
-    except Exception as exc:
+    df = None
+    last_exc: Exception | None = None
+    for dataset in dict.fromkeys(
+        [C.BQ_LABEL_DATASET, getattr(C, "LEGACY_LABEL_DATASET", "taxonomy_labelling")]
+    ):
+        fq = (
+            f"{C.BQ_PROJECT}.{dataset}."
+            f"{C.L2_TOPICS_PREFIX}_{level}_{run_timestamp}"
+        )
+        try:
+            df = client().query(f"SELECT * FROM `{fq}`").to_dataframe()
+            break
+        except Exception as exc:  # try the legacy label dataset next
+            last_exc = exc
+    if df is None:
         log.warning(
             "No L2 topics table %s (%s) — rows will fall back to the L1 "
             "community label. Run taxonomy_naming for this timestamp.",
             fq,
-            str(exc)[:120],
+            str(last_exc)[:120] if last_exc else "not found",
         )
         return pd.DataFrame(columns=cols)
     if df.empty:
@@ -359,7 +378,7 @@ def fetch_rt_section(journals: list[str], year_from: int, year_to: int) -> pd.Da
     return df
 
 
-# --- mapper output (opportunity_mapping) ------------------------------------
+# --- mapper output (raw dataset, versioned by run) ---------------------------
 
 
 def table_id(name: str, run_timestamp: str) -> str:
@@ -440,7 +459,7 @@ def write_reference_table(df: pd.DataFrame, name: str) -> str:
 
 
 def write_table(df: pd.DataFrame | None, name: str, run_timestamp: str) -> str:
-    """Replace `opportunity_mapping.{name}_{timestamp}`. Empty frame deletes the table."""
+    """Replace `{BQ_OUT_DATASET}.{name}_{timestamp}`. Empty frame deletes the table."""
     import pandas_gbq
 
     pandas_gbq.context.location = C.BQ_LOCATION
@@ -507,7 +526,7 @@ def list_run_timestamps() -> list[str]:
     try:
         tables = client().list_tables(ds_id)
     except Exception as exc:
-        log.warning("list opportunity_mapping tables: %s", exc)
+        log.warning("list raw opportunity tables: %s", exc)
         return []
     stamps = set()
     for t in tables:

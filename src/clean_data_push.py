@@ -1,17 +1,20 @@
-"""Publish the scope-drift read model for one run.
+"""Push stakeholder data from the raw tables to the clean dataset.
 
-The pipeline tables stay in ``raw_citation_network_data``. This script adds
-three stable tables in ``leiden_output``. Each row carries ``run_timestamp``.
-Publishing a run again deletes only that run's rows in ``leiden_output`` and
-appends the new ones.
+The pipeline tables stay in ``raw_citation_network_data``. This script
+generates three stable stakeholder tables in ``leiden_output`` from those
+raw tables. Each row carries ``run_timestamp``.
+
+Nothing is replaced: this script never deletes, updates, or overwrites
+existing clean rows. If a run is already present in a clean table, that
+table is left untouched for the run; missing tables are appended to.
 
     papers        one row per paper (classification + metadata + scope)
     communities   one row per community at macro, meso, and micro
     journals      one row per journal the dashboard scored
 
 Usage:
-    python src/read_model.py --timestamp 20260721_122750
-    python src/read_model.py -t 20260721_122750
+    python src/clean_data_push.py --timestamp 20260721_122750
+    python src/clean_data_push.py -t 20260721_122750
 """
 
 from __future__ import annotations
@@ -39,14 +42,17 @@ if load_dotenv is not None:
 
 BQ_PROJECT = os.environ.get("BQ_PROJECT", "ocean-tech-adv-analytics-c-tfs")
 BQ_DATASET = os.environ.get("BQ_DATASET", "raw_citation_network_data")
-BQ_LABEL_DATASET = os.environ.get("BQ_LABEL_DATASET", "taxonomy_labelling")
+# Labels live in the raw dataset; taxonomy_labelling is read only as a
+# fallback for runs published before labels moved into raw.
+BQ_LABEL_DATASET = os.environ.get("BQ_LABEL_DATASET", BQ_DATASET)
+LEGACY_LABEL_DATASET = "taxonomy_labelling"
 BQ_READ_DATASET = os.environ.get("BQ_READ_DATASET", "leiden_output")
 BQ_LOCATION = "EU"
 LEVELS = ("macro", "meso", "micro")
 TS_RE = re.compile(r"^\d{8}_\d{6}$")
 
 LOG_DIR = Path(r"C:\Users\sophie.wilson\Documents\scope_drift_outputs\logs")
-log = logging.getLogger("read_model")
+log = logging.getLogger("clean_data_push")
 
 PAPERS_FIELDS = [
     ("run_timestamp", "STRING", "REQUIRED"),
@@ -104,7 +110,7 @@ def setup_logging(run_timestamp: str) -> None:
     stream_handler = logging.StreamHandler(sys.stdout)
     stream_handler.setFormatter(fmt)
     file_handler = logging.FileHandler(
-        LOG_DIR / f"read_model_{run_timestamp}.log", encoding="utf-8"
+        LOG_DIR / f"clean_data_push_{run_timestamp}.log", encoding="utf-8"
     )
     file_handler.setFormatter(fmt)
     root.addHandler(stream_handler)
@@ -157,16 +163,22 @@ def ensure_table(bq: bigquery.Client, table: str, fields: list[tuple[str, str, s
     return fq
 
 
-def delete_run(bq: bigquery.Client, fq_table: str, run_timestamp: str) -> None:
+def run_row_count(bq: bigquery.Client, fq_table: str, run_timestamp: str) -> int:
+    """Rows already in a clean table for this run (0 if the table is absent)."""
+    if not table_exists(bq, fq_table):
+        return 0
     job_config = bigquery.QueryJobConfig(
         query_parameters=[
             bigquery.ScalarQueryParameter("ts", "STRING", run_timestamp)
         ]
     )
-    bq.query(
-        f"DELETE FROM `{fq_table}` WHERE run_timestamp = @ts",
-        job_config=job_config,
-    ).result()
+    rows = list(
+        bq.query(
+            f"SELECT COUNT(*) AS n FROM `{fq_table}` WHERE run_timestamp = @ts",
+            job_config=job_config,
+        ).result()
+    )
+    return int(rows[0]["n"]) if rows else 0
 
 
 def write_frame(
@@ -177,10 +189,16 @@ def write_frame(
     run_timestamp: str,
 ) -> None:
     fq = ensure_table(bq, table, fields)
-    delete_run(bq, fq, run_timestamp)
+    if run_row_count(bq, fq, run_timestamp):
+        log.info(
+            "  %s: run %s already present; leaving existing rows untouched",
+            table,
+            run_timestamp,
+        )
+        return
     columns = [name for name, _, _ in fields]
     if df is None or df.empty:
-        log.info("  %s: removed rows for %s; nothing new to append", table, run_timestamp)
+        log.info("  %s: nothing new to append for %s", table, run_timestamp)
         return
     out = df.loc[:, columns].copy()
     pandas_gbq.to_gbq(
@@ -201,7 +219,7 @@ def _flag(alias: str, column: str) -> str:
     )
 
 
-def publish_papers(bq: bigquery.Client, run_timestamp: str) -> None:
+def push_papers(bq: bigquery.Client, run_timestamp: str) -> None:
     classification = f"{BQ_PROJECT}.{BQ_DATASET}.classification_raw_{run_timestamp}"
     metadata = f"{BQ_PROJECT}.{BQ_DATASET}.pub_metadata_raw_{run_timestamp}"
     if not table_exists(bq, classification) or not table_exists(bq, metadata):
@@ -280,7 +298,12 @@ def publish_papers(bq: bigquery.Client, run_timestamp: str) -> None:
         )
 
     fq = ensure_table(bq, "papers", PAPERS_FIELDS)
-    delete_run(bq, fq, run_timestamp)
+    if run_row_count(bq, fq, run_timestamp):
+        log.info(
+            "  papers: run %s already present; leaving existing rows untouched",
+            run_timestamp,
+        )
+        return
     job_config = bigquery.QueryJobConfig(
         query_parameters=[
             bigquery.ScalarQueryParameter("ts", "STRING", run_timestamp)
@@ -336,10 +359,16 @@ def _string_expr(columns: set[str], column: str) -> str:
 
 def fetch_label_rows(bq: bigquery.Client, run_timestamp: str, level: str) -> pd.DataFrame | None:
     """One community per row for a level, or None when that level was not labelled."""
-    labels = f"{BQ_PROJECT}.{BQ_LABEL_DATASET}.cluster_labels_{level}_{run_timestamp}"
-    try:
-        label_table = bq.get_table(labels)
-    except NotFound:
+    labels = ""
+    label_table = None
+    for dataset in dict.fromkeys([BQ_LABEL_DATASET, LEGACY_LABEL_DATASET]):
+        labels = f"{BQ_PROJECT}.{dataset}.cluster_labels_{level}_{run_timestamp}"
+        try:
+            label_table = bq.get_table(labels)
+            break
+        except NotFound:
+            continue
+    if label_table is None:
         log.info("  skip %s: %s not found", level, labels)
         return None
 
@@ -384,7 +413,7 @@ def fetch_label_rows(bq: bigquery.Client, run_timestamp: str, level: str) -> pd.
     frame["parent_name"] = frame["parent_name"].fillna("").astype(str).str.strip()
     frame["taxonomy_key"] = frame["taxonomy_key"].fillna("").astype(str)
     frame["n_papers"] = pd.to_numeric(frame["n_papers"], errors="coerce").fillna(0).astype("int64")
-    # Leiden count until publish_communities replaces it with leiden + taxonomy.
+    # Leiden count until push_communities replaces it with leiden + taxonomy.
     frame["n_papers_enriched"] = frame["n_papers"]
     frame["community_id"] = frame["community_id"].astype("int64")
     frame["run_timestamp"] = run_timestamp
@@ -396,10 +425,18 @@ def fetch_label_rows(bq: bigquery.Client, run_timestamp: str, level: str) -> pd.
 def fetch_topic_rollup(bq: bigquery.Client, run_timestamp: str, level: str) -> pd.DataFrame:
     """unit_name, L0 parent, and an L2-topic string for each community."""
     empty = pd.DataFrame(columns=["community_id", "unit_name", "parent_name", "topics_fallback"])
-    topics_table = f"{BQ_PROJECT}.{BQ_LABEL_DATASET}.cluster_l2_topics_{level}_{run_timestamp}"
-    try:
-        table = bq.get_table(topics_table)
-    except NotFound:
+    topics_table = ""
+    table = None
+    for dataset in dict.fromkeys([BQ_LABEL_DATASET, LEGACY_LABEL_DATASET]):
+        topics_table = (
+            f"{BQ_PROJECT}.{dataset}.cluster_l2_topics_{level}_{run_timestamp}"
+        )
+        try:
+            table = bq.get_table(topics_table)
+            break
+        except NotFound:
+            continue
+    if table is None:
         log.info("  %s: no cluster_l2_topics table; names fall back to short_label", level)
         return empty
 
@@ -476,7 +513,7 @@ def _attach_enriched_counts(
     return out
 
 
-def publish_communities(bq: bigquery.Client, run_timestamp: str) -> pd.DataFrame | None:
+def push_communities(bq: bigquery.Client, run_timestamp: str) -> pd.DataFrame | None:
     """Write communities. None means no label tables existed, so existing rows stay."""
     frames: list[pd.DataFrame] = []
     found_any = False
@@ -542,7 +579,7 @@ def join_names(value: object, lookup: dict[int, str]) -> str:
     return "; ".join(lookup.get(community_id, str(community_id)) for community_id in parse_ids(value))
 
 
-def publish_journals(
+def push_journals(
     bq: bigquery.Client,
     run_timestamp: str,
     communities: pd.DataFrame,
@@ -603,22 +640,64 @@ def publish_journals(
     write_frame(bq, pd.DataFrame(rows), "journals", JOURNALS_FIELDS, run_timestamp)
 
 
-def publish(run_timestamp: str) -> None:
+def validate_clean_data(bq: bigquery.Client, run_timestamp: str) -> None:
+    """Fail if leiden_output tables do not match the declared columns.
+
+    Checks name, type and mode for every declared field, in order. papers is
+    required; communities/journals are checked when the table exists (they
+    are left unchanged when a run has no labels or journal summary).
+    """
+    problems: list[str] = []
+    for table, fields, required in (
+        ("papers", PAPERS_FIELDS, True),
+        ("communities", COMMUNITIES_FIELDS, False),
+        ("journals", JOURNALS_FIELDS, False),
+    ):
+        fq = f"{BQ_PROJECT}.{BQ_READ_DATASET}.{table}"
+        try:
+            existing = bq.get_table(fq)
+        except NotFound:
+            if required:
+                problems.append(f"{fq}: table missing")
+            else:
+                log.warning("  validate: %s not present, skipped", fq)
+            continue
+        aliases = {"INTEGER": "INT64", "BOOLEAN": "BOOL", "FLOAT": "FLOAT64"}
+        got = [
+            (f.name, aliases.get(f.field_type, f.field_type), f.mode)
+            for f in existing.schema
+        ]
+        want = [(name, typ, mode) for name, typ, mode in fields]
+        if got != want:
+            problems.append(
+                f"{fq}: schema mismatch\n    want: {want}\n    got:  {got}"
+            )
+        else:
+            log.info("  validate: %s columns ok (%s fields)", fq, len(want))
+    if problems:
+        raise SystemExit(
+            "leiden_output validation failed for "
+            f"{run_timestamp}:\n  " + "\n  ".join(problems)
+        )
+
+
+def push_clean(run_timestamp: str) -> None:
     pandas_gbq.context.project = BQ_PROJECT
     pandas_gbq.context.location = BQ_LOCATION
     bq = client()
     ensure_dataset(bq)
-    log.info("Publishing read model for %s", run_timestamp)
-    publish_papers(bq, run_timestamp)
-    communities = publish_communities(bq, run_timestamp)
+    log.info("Pushing stakeholder data for %s (raw -> clean, no replacement)", run_timestamp)
+    push_papers(bq, run_timestamp)
+    communities = push_communities(bq, run_timestamp)
     if communities is None:
         communities = load_published_communities(bq, run_timestamp)
-    publish_journals(bq, run_timestamp, communities)
-    log.info("Read model ready in %s.%s", BQ_PROJECT, BQ_READ_DATASET)
+    push_journals(bq, run_timestamp, communities)
+    validate_clean_data(bq, run_timestamp)
+    log.info("Stakeholder data ready in %s.%s", BQ_PROJECT, BQ_READ_DATASET)
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Publish the scope-drift read model for one run.")
+    parser = argparse.ArgumentParser(description="Push stakeholder data from raw to leiden_output for one run.")
     parser.add_argument(
         "-t",
         "--timestamp",
@@ -632,7 +711,7 @@ def main() -> None:
     args = parse_args()
     run_timestamp = require_timestamp(args.timestamp)
     setup_logging(run_timestamp)
-    publish(run_timestamp)
+    push_clean(run_timestamp)
 
 
 if __name__ == "__main__":

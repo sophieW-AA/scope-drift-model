@@ -7,8 +7,9 @@ that touches the repo markdown, and you re-run it when the JD table changes:
     python src/opportunities/seed_jd.py --path .\\some\\other\\opportunities.md
     python src/opportunities/seed_jd.py --dry-run
 
-It writes `ocean-tech-adv-analytics-c-tfs.opportunity_mapping.jd_opportunities`,
-which is un-versioned and shared by every run.
+It writes `jd_opportunities` in the raw dataset
+(`ocean-tech-adv-analytics-c-tfs.raw_citation_network_data`), which is
+un-versioned and shared by every run.
 """
 
 from __future__ import annotations

@@ -44,7 +44,9 @@ if load_dotenv is not None:
 BQ_BILL_PROJECT = "ocean-tech-adv-analytics-c-esf"
 BQ_PROJECT = "ocean-tech-adv-analytics-c-tfs"
 BQ_DATASET = "raw_citation_network_data"
-BQ_LABEL_DATASET = "taxonomy_labelling"
+# Labels live in the raw dataset (legacy runs: taxonomy_labelling; copy_run
+# only clones tables that exist, and read-side fallbacks cover old runs).
+BQ_LABEL_DATASET = "raw_citation_network_data"
 BQ_LOCATION = "EU"
 AIRAK_PUBLICATION = "ocean-breeze-tier-1.airak.Publication"
 AIRAK_JOURNAL = "ocean-breeze-tier-1.airak.Journal"
@@ -561,6 +563,17 @@ def copy_run(bq: bigquery.Client, source: str, dest: str) -> None:
         for level in LEVELS:
             src = label_id(prefix, level, source)
             dst = label_id(prefix, level, dest)
+            if not table_exists(bq, src):
+                # Legacy runs keep labels in taxonomy_labelling; clone those
+                # into the raw dataset under the new run id instead.
+                legacy = (
+                    f"{BQ_PROJECT}.taxonomy_labelling."
+                    f"{prefix}_{level}_{source}"
+                )
+                if table_exists(bq, legacy):
+                    src = legacy
+                else:
+                    continue
             if not clone_table(bq, src, dst):
                 continue
             if "run_timestamp" not in column_names(bq, dst):

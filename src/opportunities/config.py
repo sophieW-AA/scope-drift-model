@@ -247,8 +247,13 @@ OFFBRAND_TITLE_RE = (
 
 BQ_PROJECT = "ocean-tech-adv-analytics-c-tfs"
 BQ_DATASET = "raw_citation_network_data"
-BQ_OUT_DATASET = "opportunity_mapping"
-BQ_LABEL_DATASET = "taxonomy_labelling"
+# All working data lives in the raw dataset: versioned mapper tables and the
+# stakeholder runs/subfields tables included. leiden_output (clean_data_push) is
+# the only clean output dataset; nothing here writes to it.
+BQ_OUT_DATASET = BQ_DATASET
+BQ_CLEAN_DATASET = BQ_DATASET
+BQ_LABEL_DATASET = BQ_DATASET
+LEGACY_LABEL_DATASET = "taxonomy_labelling"
 BQ_LOCATION = "EU"
 # Reference tables that are not per-run (loaded once, reused by every run)
 JD_TABLE = "jd_opportunities"

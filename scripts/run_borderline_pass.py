@@ -74,7 +74,7 @@ def load_inputs(run: str) -> tuple[pd.DataFrame, dict[int, str], dict[int, str]]
     labels = client.query(
         f"""
         SELECT cluster_id, short_label, long_label
-        FROM `ocean-tech-adv-analytics-c-tfs.taxonomy_labelling.cluster_labels_meso_{run}`
+        FROM `ocean-tech-adv-analytics-c-tfs.raw_citation_network_data.cluster_labels_meso_{run}`
         """
     ).to_dataframe()
     short, long = {}, {}

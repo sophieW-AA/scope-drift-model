@@ -458,20 +458,35 @@ def load_run_metadata() -> dict:
         return {}
 
 
+def _label_table_candidates(level: str) -> list[str]:
+    """Label tables in the raw dataset, then the legacy taxonomy_labelling."""
+    datasets = [BQ_DATASET]
+    if "taxonomy_labelling" not in datasets:
+        datasets.append("taxonomy_labelling")
+    return [
+        f"{BQ_PROJECT}.{ds}.cluster_labels_{level}_{RUN_TIMESTAMP}"
+        for ds in datasets
+    ]
+
+
 def load_gpt_labels_single(level: str) -> dict:
-    """Load cluster short labels for one level from BigQuery taxonomy_labelling."""
+    """Load cluster short labels for one level from the raw dataset."""
     if not RUN_TIMESTAMP:
         log.warning("No RUN_TIMESTAMP — cannot load taxonomy labels from BigQuery")
         return {}
 
-    table = f"{BQ_PROJECT}.taxonomy_labelling.cluster_labels_{level}_{RUN_TIMESTAMP}"
-    try:
-        client = bigquery.Client(project=BQ_PROJECT, location="EU")
-        df = client.query(
-            f"SELECT cluster_id, short_label FROM `{table}`"
-        ).to_dataframe()
-    except Exception as e:
-        log.warning("Could not load labels from %s: %s", table, e)
+    df = None
+    table = ""
+    client = bigquery.Client(project=BQ_PROJECT, location="EU")
+    for table in _label_table_candidates(level):
+        try:
+            df = client.query(
+                f"SELECT cluster_id, short_label FROM `{table}`"
+            ).to_dataframe()
+            break
+        except Exception as e:
+            log.warning("Could not load labels from %s: %s", table, e)
+    if df is None:
         return {}
 
     labels = {}
@@ -490,18 +505,19 @@ def load_gpt_labels_all() -> dict:
 
     client = bigquery.Client(project=BQ_PROJECT, location="EU")
     for level in ["macro", "meso", "micro"]:
-        table = (
-            f"{BQ_PROJECT}.taxonomy_labelling.cluster_labels_{level}_{RUN_TIMESTAMP}"
-        )
-        try:
-            df = client.query(
-                f"""
-                SELECT cluster_id, short_label, long_label, keywords, summary
-                FROM `{table}`
-                """
-            ).to_dataframe()
-        except Exception as e:
-            log.warning("Could not load labels from %s: %s", table, e)
+        df = None
+        for table in _label_table_candidates(level):
+            try:
+                df = client.query(
+                    f"""
+                    SELECT cluster_id, short_label, long_label, keywords, summary
+                    FROM `{table}`
+                    """
+                ).to_dataframe()
+                break
+            except Exception as e:
+                log.warning("Could not load labels from %s: %s", table, e)
+        if df is None:
             continue
 
         for _, row in df.iterrows():

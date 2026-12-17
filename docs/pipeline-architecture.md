@@ -44,24 +44,24 @@ main.py -t 20260818_090851
    IN    classification_raw + pub_metadata_raw + cit_links_raw
          + cluster_labels_{level}
    DOES  find each journal's core clusters, flag out-of-scope papers
-   OUT   6 HTML dashboards + paper_scope
+   OUT   paper_scope + scope tables in BigQuery (HTML only with --html)
                               │
                               ▼
-6. PDF                      src/build_scope_drift_report_pdf.py  [--skip-pdf]
-   IN    scope_dashboard.html + drift_dashboard.html
-   DOES  render the scope story as a report
-   OUT   Scope_Drift_Report.pdf
+7. CLEAN DATA PUSH              src/clean_data_push.py  [mandatory, last]
+   IN    raw classification + metadata + paper_scope + labels
+   DOES  generate stakeholder tables from raw, validate clean columns
+   OUT   leiden_output.papers / communities / journals
 
 
    off to the side, optional:
 
-5. GT MAP                          scripts/build_gt_network_map.py  [--gt]
+6. GT MAP                          scripts/build_gt_network_map.py  [--gt]
    IN    classification_raw + pub_metadata_raw + manual truth .ods
    DOES  overlay manual scope labels on the community map
    OUT   output/gt_network_map.html
 ```
 
-The opportunity mapper (`python src/opportunities/run.py`) is **not** part of `main.py`. It sits downstream and consumes `classification_raw`, `pub_metadata_raw`, `cluster_labels_meso` and `paper_scope`.
+The opportunity mapper runs as a default step of `main.py` after scope and before the clean data push (`src/opportunities/run.py --run {ts}`, final phase; skip with `--skip-opportunities`), and can also be run standalone. It consumes `classification_raw`, `pub_metadata_raw`, `cluster_labels_meso` and `paper_scope`.
 
 Its market phase is deliberately independent of the export corpus:
 
@@ -72,7 +72,7 @@ Its market phase is deliberately independent of the export corpus:
 
 `cwts_export.py` remains Frontiers-seeded because Leiden needs a relevant citation neighbourhood for scope analysis. Counts from that ego network are never labelled or used as global market volume.
 
-A person run is a separate path. `--network-entity person` builds an author citation network, runs Leiden, then labels the author communities deterministically (no LLM) and builds scope community profiles. It does not build dashboards or write the read model. See [Person network](#person-network).
+A person run is a separate path. `--network-entity person` builds an author citation network, runs Leiden, then labels the author communities deterministically (no LLM) and builds scope community profiles. It does not build dashboards or run the clean data push. See [Person network](#person-network).
 
 ---
 
@@ -80,15 +80,16 @@ A person run is a separate path. `--network-entity person` builds an author cita
 
 | Step | Flag | File | Reads | Writes |
 |---|---|---|---|---|
-| **1 Export** | `--export` (off by default) | `src/cwts_export.py` | `ocean-breeze-tier-1.airak` Publication, PublicationCitation, Journal | `pubs_raw_{ts}`, `pub_metadata_raw_{ts}`, `cit_links_raw_{ts}`, `run_metadata_{ts}` |
+| **1 Export** | default when no `-t`; `--export` forces with `-t` | `src/cwts_export.py` | `ocean-breeze-tier-1.airak` Publication, PublicationCitation, Journal | `pubs_raw_{ts}`, `pub_metadata_raw_{ts}`, `cit_links_raw_{ts}`, `run_metadata_{ts}` |
 | **2 Leiden** | on by default, `--skip-leiden` | `src/subprocess_leiden.py` + `publicationclassification.jar` | `pubs_raw_{ts}`, `cit_links_raw_{ts}` | `classification_raw_{ts}` |
 | **2b Taxonomy assignment** | `--taxonomy-enrichment` (off by default) | `src/taxonomy_assignment.py` | `classification_raw_{ts}`, `pub_metadata_raw_{ts}`, AIRAK, `fw_taxonomy` v6 | rows appended to `classification_raw_{ts}` with `assignment_method` |
 | **3 Taxonomy** | on by default, `--skip-taxonomy` | `src/taxonomy_naming.py` | Leiden rows of `classification_raw_{ts}` ⋈ `pub_metadata_raw_{ts}`, Frontiers taxonomy, OpenAI | `cluster_labels_{level}_{ts}`, `cluster_taxonomy_labels_{level}_{ts}` |
 | **4 Dashboard** | on by default, `--skip-dashboard` | `src/build_unified_dashboard.py` | `classification_raw`, `pub_metadata_raw`, `cit_links_raw`, `run_metadata`, labels, OpenAI | `paper_scope_{ts}`, `journal_summary_{ts}`, `scope_*_{ts}`; HTML only with `--html` |
-| **5 GT map** | `--gt` (off by default) | `scripts/build_gt_network_map.py` | `manual_scope_check_truth.ods`, `classification_raw`, `pub_metadata_raw` | `output/gt_network_map.html` |
-| **6 PDF** | on by default, `--skip-pdf` | `src/build_scope_drift_report_pdf.py` | `scope_dashboard.html` + `drift_dashboard.html` (embedded JS constants) | `Scope_Drift_Report.pdf` |
+| **5 Opportunities** | on by default, `--skip-opportunities` | `src/opportunities/run.py` (final phase) | raw run tables, OpenAlex | `final_journal_opportunities_{ts}` + stakeholder `runs`/`subfields` in raw; local Excel/JSON |
+| **6 GT map** | `--gt` + `--html` (off by default) | `scripts/build_gt_network_map.py` | `manual_scope_check_truth.ods`, `classification_raw`, `pub_metadata_raw` | `output/gt_network_map.html` |
+| **7 Clean data push** | mandatory, last, no skip flag | `src/clean_data_push.py` | raw classification, metadata, `paper_scope`, labels, `journal_summary` | `leiden_output.papers`, `communities`, `journals` (append-only; validates columns) |
 
-All BigQuery tables live in project `ocean-tech-adv-analytics-c-tfs`, location EU. HTML and PDF land in `C:\Users\sophie.wilson\Documents\scope_drift_outputs\dashboards`.
+All BigQuery tables live in project `ocean-tech-adv-analytics-c-tfs`, location EU. HTML lands in `C:\Users\sophie.wilson\Documents\scope_drift_outputs\dashboards`. No PDFs are produced.
 
 ---
 
@@ -160,7 +161,7 @@ Requires `OPENAI_API_KEY` (or `GPT4_OPENAI_KEY`); the script calls `load_dotenv(
 
 The analytical heart of the pipeline. For each journal in `JOURNALS` it determines primary clusters by `PRIMARY_COVERAGE` (0.8) coverage, flags out-of-scope papers, and layers on several LLM passes: borderline community judging, hard negatives, and paper-level demotion inside method-broad primary communities. LLM results are cached to `cwts_output/scope_llm_borderline_*.json` and `scope_paper_llm_*.json`.
 
-It consumes step 3's labels via `load_gpt_labels_single` / `load_gpt_labels_all`, which read `cluster_id`, `short_label`, `long_label`, `keywords` and `summary` from `taxonomy_labelling.cluster_labels_{level}_{ts}`. This is a soft dependency — missing labels fall back to `Cluster {id}` placeholders — but it is not only cosmetic: the hard-negative pass compares label tokens between in-scope and candidate communities, so unlabelled clusters weaken the scope classification itself, not just the display.
+It consumes step 3's labels via `load_gpt_labels_single` / `load_gpt_labels_all`, which read `cluster_id`, `short_label`, `long_label`, `keywords` and `summary` from `raw_citation_network_data.cluster_labels_{level}_{ts}` (falling back to the legacy `taxonomy_labelling` dataset for older runs). This is a soft dependency — missing labels fall back to `Cluster {id}` placeholders — but it is not only cosmetic: the hard-negative pass compares label tokens between in-scope and candidate communities, so unlabelled clusters weaken the scope classification itself, not just the display.
 
 Writes everything it computes to BigQuery (`raw_citation_network_data`, suffix `_{ts}`): `paper_scope`, `journal_summary`, `scope_journal_communities`, `scope_journal_drift_yearly`, `scope_example_papers`, `scope_communities`, `scope_community_edges`, `scope_cluster_profiles`, `scope_cluster_keywords` and `scope_run_config` (see the README table for columns). The LLM verdicts and reasons that used to live only in the local caches are in `scope_journal_communities` (borderline) and `paper_scope` (paper LLM). Set `PAPER_SCOPE_TO_BQ=0` to suppress the writes.
 
@@ -168,15 +169,21 @@ The six HTML files — `scope_dashboard`, `drift_dashboard`, `clusters`, `networ
 
 > **Note:** the journal tables only cover journals passed in `JOURNALS` / `JOURNALS_FILE`. `main.py` defaults to eight titles.
 
-### 5. GT network map — `scripts/build_gt_network_map.py`
+### 5. Clean data push — `src/clean_data_push.py`
 
-Optional validation step behind `--gt`. Overlays a manually labelled ground-truth spreadsheet (`manual_scope_check_truth.ods`, read from OneDrive) onto the community map so scope calls can be checked against human judgement. Writes `output/gt_network_map.html`.
+Mandatory final paper step. Generates the stakeholder tables in `leiden_output` from the raw tables and validates their columns. It replaces nothing: a run already present in a clean table is left untouched, and only missing tables are appended to.
 
-### 6. PDF report — `src/build_scope_drift_report_pdf.py`
+### 6. GT network map — `scripts/build_gt_network_map.py`
 
-Parses the JavaScript constants embedded in `scope_dashboard.html` and `drift_dashboard.html` and renders `Scope_Drift_Report.pdf`. It reads no BigQuery at all, so it hard-depends on step 4 having produced both files — it exits with `Missing <path>` if either is absent.
+Optional validation step behind `--gt` (with `--html`). Overlays a manually labelled ground-truth spreadsheet (`manual_scope_check_truth.ods`, read from OneDrive) onto the community map so scope calls can be checked against human judgement. Writes `output/gt_network_map.html`.
 
-From the scope page it takes `journals[]` (name, article count, out-of-scope count, example papers) plus `run_metadata` and `meta` for the run id, year range and cluster level. From the drift page it takes `summary[]` (journal, JSD, entropy delta), which sets the journal ordering and the High/Medium/Low drift bands. Paths are overridable with `--scope-html`, `--drift-html` and `--out-pdf`.
+---
+
+## Dataset layout
+
+`leiden_output` is the only clean output dataset. Its three stable stakeholder tables (`papers`, `communities`, `journals`, keyed by `run_timestamp`) are generated from the raw tables only by `src/clean_data_push.py`, which runs as the mandatory final paper step in `main.py` (no skip flag), replaces nothing (existing clean rows for a run are left untouched), and validates the `leiden_output` columns after writing — a mismatch fails the run. `main.py` produces no PDFs; with no flags it defaults to a new network export, then Leiden, taxonomy, scope to BigQuery, and the clean data push.
+
+Everything else is working/raw data in the raw datasets: network, classification, taxonomy labels (`cluster_labels_*`, `cluster_taxonomy_labels_*`, `cluster_l2_topics_*`), scope tables, and opportunity tables all live in `raw_citation_network_data` (paper/opportunities) or `raw_citation_network_data_person` (person). Readers fall back to the legacy `taxonomy_labelling` dataset for runs published before labels moved into raw. The code change does not migrate existing BigQuery tables.
 
 ---
 
@@ -193,7 +200,7 @@ python main.py -t 20260818_090851
 python main.py --export --start-year 2020 --end-year 2026 --network-mode full
 
 # Dashboard only (the step that writes paper_scope)
-python main.py -t 20260818_090851 --skip-leiden --skip-taxonomy --skip-pdf
+python main.py -t 20260818_090851 --skip-leiden --skip-taxonomy
 
 # Author citation network, then Leiden, then stop
 python main.py --network-entity person --export --start-year 2023 --end-year 2026
@@ -221,7 +228,7 @@ python main.py --network-entity person -t 20261016_120000
 
 - **Steps fail closed.** `run_step` raises `SystemExit` on any non-zero exit code, so a failure aborts the remaining steps rather than producing partial output silently.
 - **Two steps cost real money.** Taxonomy naming and the dashboard both call OpenAI per cluster or per paper batch. Taxonomy has no resume, so a re-run pays for every cluster again.
-- **Step 6 depends on step 4's files, not on BigQuery.** Skipping the dashboard while keeping the PDF will fail on a missing `scope_dashboard.html`.
+- **The clean data push is mandatory.** Skipping the dashboard still pushes papers/communities (scope columns null, journals left unchanged), and a `leiden_output` column mismatch fails the run at the final step.
 - **`subprocess_leiden.py` has a hardcoded `DATA_TIMESTAMP` fallback.** Running it directly without `RUN_TIMESTAMP` set will silently cluster whatever run that constant points at.
 - **`java -Xmx350g`** means step 2 is only viable on the large-memory host.
 - **A person Leiden run loads every author-author edge into memory.** One paper citation becomes a pair for every citing author and cited author. Leiden logs the author and edge counts before the jar starts. The person block uses macro resolution `2e-6` and a macro minimum of 5,000.
@@ -230,7 +237,7 @@ python main.py --network-entity person -t 20261016_120000
 
 ## Person network
 
-`--network-entity person` on `main.py` runs [src/person_network_export.py](../src/person_network_export.py), then Leiden, then taxonomy naming in deterministic mode (`TAXONOMY_NAMING_MODE=deterministic`, set by `run_person`). Deterministic naming reuses the person branch of `src/taxonomy_naming.py`: each author community is described by the distinct papers of its authors (`author_papers_person_{ts}`), the top Frontiers-taxonomy L1 topics of the sampled papers become the core/bleed labels, and no OpenAI call is made. Outputs land in the old schema — `taxonomy_labelling.cluster_labels_{level}_{ts}`, `cluster_taxonomy_labels_{level}_{ts}`, `cluster_l2_topics_{level}_{ts}` — plus scope community profiles at `raw_citation_network_data_person.scope_community_profiles_person_{ts}` (one row per community and level: authors, papers, journals, year range, label). Both are copied into the run-folder dataset `run_{ts}` as `taxonomy_cluster_labels_{level}`, `taxonomy_cluster_taxonomy_labels_{level}`, `taxonomy_l2_topics_{level}` and `scope_community_profiles`. `--skip-taxonomy` restores the old Leiden-only person run. The dashboard, read model, PDF, and opportunities scripts stay on the paper dataset and are not called.
+`--network-entity person` on `main.py` runs [src/person_network_export.py](../src/person_network_export.py), then Leiden, then taxonomy naming in deterministic mode (`TAXONOMY_NAMING_MODE=deterministic`, set by `run_person`). Deterministic naming reuses the person branch of `src/taxonomy_naming.py`: each author community is described by the distinct papers of its authors (`author_papers_person_{ts}`), the top Frontiers-taxonomy L1 topics of the sampled papers become the core/bleed labels, and no OpenAI call is made. Outputs land in the person raw dataset — `raw_citation_network_data_person.cluster_labels_{level}_{ts}`, `cluster_taxonomy_labels_{level}_{ts}`, `cluster_l2_topics_{level}_{ts}` — plus scope community profiles at `raw_citation_network_data_person.scope_community_profiles_person_{ts}` (one row per community and level: authors, papers, journals, year range, label). There is no separate run-folder copy dataset. `--skip-taxonomy` restores the old Leiden-only person run. The dashboard, read model, PDF, and opportunities scripts stay on the paper dataset and are not called.
 
 Nodes are AIRAK authors (`Author.AuthorId`). Papers are not nodes. An edge exists when a paper by author A cites a paper by author B. Both papers have to be published in `START_YEAR`–`END_YEAR`.
 

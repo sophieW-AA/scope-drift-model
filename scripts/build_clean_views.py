@@ -28,7 +28,7 @@ from google.cloud import bigquery
 BILL_PROJECT = "ocean-tech-adv-analytics-p-usr"
 PROJECT = "ocean-tech-adv-analytics-c-tfs"
 DEST = f"{PROJECT}.clean_views"
-LABELS = f"{PROJECT}.taxonomy_labelling"
+LABELS = f"{PROJECT}.raw_citation_network_data"
 LEVELS = ("macro", "meso", "micro")
 PARENT = {"micro": "meso", "meso": "macro"}
 

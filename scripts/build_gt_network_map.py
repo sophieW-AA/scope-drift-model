@@ -121,7 +121,7 @@ def norm_journal(val: object) -> str:
 
 
 def load_labels(path: Path | None = None) -> dict[int, str]:
-    """Load short labels from local CSV if present, else BigQuery taxonomy_labelling."""
+    """Load short labels from local CSV if present, else BigQuery raw labels."""
     labels_file = path or LABELS_CSV
     if labels_file.exists():
         df = pd.read_csv(labels_file)
@@ -140,7 +140,7 @@ def load_labels(path: Path | None = None) -> dict[int, str]:
         return {}
     level = "macro" if labels_file == LABELS_CSV else "meso"
     table = (
-        f"ocean-tech-adv-analytics-c-tfs.taxonomy_labelling.cluster_labels_{level}_{ts}"
+        f"ocean-tech-adv-analytics-c-tfs.raw_citation_network_data.cluster_labels_{level}_{ts}"
     )
     try:
         client = bigquery.Client(

@@ -34,7 +34,7 @@ That one command:
 2. evaluates all 252 OpenAlex subfields;
 3. maps qualified markets to Leiden meso and micro communities by DOI;
 4. grades and routes every field;
-5. writes the versioned result to `opportunity_mapping` and appends the stakeholder tables in `opportunity_clean`;
+5. writes the versioned result and the stakeholder tables (`runs`, `subfields`) to the raw dataset `raw_citation_network_data`;
 6. creates local JSON, manifest and readable Excel files; and
 7. writes a timestamped run log.
 
@@ -166,22 +166,22 @@ filtered Excel. It does not recalculate the analytics.
 
 Project: `ocean-tech-adv-analytics-c-tfs`, location: EU.
 
-The supported final run writes both sets, under the citation-run timestamp:
+All opportunity tables live in the raw dataset `raw_citation_network_data`, under the citation-run timestamp:
 
-- `opportunity_mapping.final_journal_opportunities_{run}`
-- `opportunity_mapping.final_journal_opportunities_manifest_{run}`
-- `opportunity_clean.runs` and `opportunity_clean.subfields`
+- `raw_citation_network_data.final_journal_opportunities_{run}`
+- `raw_citation_network_data.final_journal_opportunities_manifest_{run}`
+- `raw_citation_network_data.runs` and `raw_citation_network_data.subfields` (stakeholder tables)
 
-`run_timestamp` is that citation run. `opportunity_clean` joins to
+`run_timestamp` is that citation run. The stakeholder tables join to
 `leiden_output.communities` on `run_timestamp`, `level = 'meso'`, and
-`community_id` from `scope_community_ids`. A run already stored in
-`opportunity_clean` is left as it is. The versioned `opportunity_mapping`
-tables are still replaced when that same run is written again.
+`community_id` from `scope_community_ids`. A run already stored in the
+stakeholder tables is left as it is. The versioned final tables are still
+replaced when that same run is written again.
 
 | Table | Grain | What it holds |
 |---|---|---|
-| `opportunity_clean.runs` | one row per citation run | OpenAlex snapshot time, market and scope gates, result counts |
-| `opportunity_clean.subfields` | one row per OpenAlex subfield per run | Proposed journal, grade, market size, action, and `scope_community_ids` |
+| `raw_citation_network_data.runs` | one row per citation run | OpenAlex snapshot time, market and scope gates, result counts |
+| `raw_citation_network_data.subfields` | one row per OpenAlex subfield per run | Proposed journal, grade, market size, action, and `scope_community_ids` |
 
 ---
 
@@ -191,7 +191,7 @@ tables are still replaced when that same run is written again.
 |---|---|
 | `run.py` / `__main__.py` | One-command orchestration, file logging and local artifacts |
 | `final_opportunities.py` | Market facts, DOI overlap, Leiden scope, scoring and routing |
-| `clean_publish.py` | Append-only write of `opportunity_clean.runs` and `subfields` |
+| `clean_publish.py` | Append-only write of the raw stakeholder tables `runs` and `subfields` |
 | `export_workbook.py` | Readable Excel and narrative columns |
 | `paths.py` | External output/log directories |
 | `bq.py` | BigQuery reads and writes |

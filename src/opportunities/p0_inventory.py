@@ -1,8 +1,8 @@
 """P0 — freeze papers and candidate communities (mix-shift + non-primary).
 
 Inputs are BigQuery only: classification_raw / pub_metadata_raw for papers,
-taxonomy_labelling for community labels, and an optional paper_scope table for
-scope flags.
+raw-dataset cluster labels for community labels, and an optional paper_scope
+table for scope flags.
 """
 
 from __future__ import annotations

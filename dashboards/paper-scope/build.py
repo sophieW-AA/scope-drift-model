@@ -13,7 +13,7 @@ def q(name,sql,cap=20):
     else: df=bq.query(sql,job_config=bigquery.QueryJobConfig(maximum_bytes_billed=cap*10**9)).to_dataframe(); df.to_parquet(f); print("bq",name,len(df),flush=True)
     QLOG.append(dict(name=name,sql=sql,rows=int(len(df)),ran=datetime.datetime.fromtimestamp(f.stat().st_mtime,datetime.timezone.utc).strftime("%Y-%m-%d %H:%M")))
     return df
-RAW=f"`{P}.raw_citation_network_data."; OM=f"`{P}.opportunity_mapping."; TL=f"`{P}.taxonomy_labelling."; LO=f"`{P}.leiden_output."
+RAW=f"`{P}.raw_citation_network_data."; OM=f"`{P}.raw_citation_network_data."; TL=f"`{P}.raw_citation_network_data."; LO=f"`{P}.leiden_output."
 # 1 journal x community counts for the Frontiers papers this run scores (opportunity_mapping.papers)
 jc=q("jc",f"select journal,community_id,count(*) n from {OM}papers_{RUN}` group by 1,2")
 jcy=q("jcy",f"select journal,community_id,year,count(*) n from {OM}papers_{RUN}` where year is not null group by 1,2,3")

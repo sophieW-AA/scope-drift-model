@@ -14,7 +14,7 @@ import sys
 from google.cloud import bigquery
 
 PROJECT = "ocean-tech-adv-analytics-c-tfs"
-LABEL_DATASET = "taxonomy_labelling"
+LABEL_DATASET = "raw_citation_network_data"
 LEVELS = ("micro", "meso", "macro")
 
 

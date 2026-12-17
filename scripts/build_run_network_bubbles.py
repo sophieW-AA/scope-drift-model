@@ -21,7 +21,7 @@ import pandas as pd
 RUN = "20260827_081311"
 PROJECT = "ocean-tech-adv-analytics-c-tfs"
 DATASET = "raw_citation_network_data"
-LABELS = "taxonomy_labelling"
+LABELS = "raw_citation_network_data"
 LAYOUT_SEED = 42
 OUT_DIR = Path.home() / "Documents" / "scope_drift_outputs" / "dashboards"
 CACHE_DIR = Path.home() / "Documents" / "scope_drift_outputs" / "cache"
