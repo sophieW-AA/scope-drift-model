@@ -72,7 +72,7 @@ Its market phase is deliberately independent of the export corpus:
 
 `cwts_export.py` remains Frontiers-seeded because Leiden needs a relevant citation neighbourhood for scope analysis. Counts from that ego network are never labelled or used as global market volume.
 
-A person run is a separate path. `--network-entity person` builds an author citation network, runs Leiden, and stops. It does not name clusters, build dashboards, or write the read model. See [Person network](#person-network).
+A person run is a separate path. `--network-entity person` builds an author citation network, runs Leiden, then labels the author communities deterministically (no LLM) and builds scope community profiles. It does not build dashboards or write the read model. See [Person network](#person-network).
 
 ---
 
@@ -230,7 +230,7 @@ python main.py --network-entity person -t 20261016_120000
 
 ## Person network
 
-`--network-entity person` on `main.py` runs [src/person_network_export.py](../src/person_network_export.py) and then Leiden. Taxonomy naming, the dashboard, the read model, the PDF, and the opportunities scripts stay on the paper dataset and are not called.
+`--network-entity person` on `main.py` runs [src/person_network_export.py](../src/person_network_export.py), then Leiden, then taxonomy naming in deterministic mode (`TAXONOMY_NAMING_MODE=deterministic`, set by `run_person`). Deterministic naming reuses the person branch of `src/taxonomy_naming.py`: each author community is described by the distinct papers of its authors (`author_papers_person_{ts}`), the top Frontiers-taxonomy L1 topics of the sampled papers become the core/bleed labels, and no OpenAI call is made. Outputs land in the old schema — `taxonomy_labelling.cluster_labels_{level}_{ts}`, `cluster_taxonomy_labels_{level}_{ts}`, `cluster_l2_topics_{level}_{ts}` — plus scope community profiles at `raw_citation_network_data_person.scope_community_profiles_person_{ts}` (one row per community and level: authors, papers, journals, year range, label). Both are copied into the run-folder dataset `run_{ts}` as `taxonomy_cluster_labels_{level}`, `taxonomy_cluster_taxonomy_labels_{level}`, `taxonomy_l2_topics_{level}` and `scope_community_profiles`. `--skip-taxonomy` restores the old Leiden-only person run. The dashboard, read model, PDF, and opportunities scripts stay on the paper dataset and are not called.
 
 Nodes are AIRAK authors (`Author.AuthorId`). Papers are not nodes. An edge exists when a paper by author A cites a paper by author B. Both papers have to be published in `START_YEAR`–`END_YEAR`.
 

@@ -1,0 +1,311 @@
+<p>This page explains <strong>author disambiguation</strong>: working out when two author records (AuthorIds) in our citation data belong to the same researcher. It sits under <ac:link><ri:page ri:content-title="Citation network mapping" ri:space-key="DA" /><ac:plain-text-link-body><![CDATA[Citation network mapping]]></ac:plain-text-link-body></ac:link>. The source data (AIRAK) is not changed. This update describes the current version, <strong>v7</strong>, run on person-network run <code>20261124_141337</code>. The earlier proof of concept is kept at the bottom of the page.</p>
+
+<ac:structured-macro ac:name="info">
+  <ac:parameter ac:name="title">Summary</ac:parameter>
+  <ac:rich-text-body>
+    <ul>
+      <li><strong>Current version:</strong> v7, run <code>20261124_141337</code>, covering all 4,962,243 AuthorIds that share a name with another AuthorId (1,096,879 repeated names).</li>
+      <li><strong>Result:</strong> 237,194 merged groups containing 553,113 AuthorIds. Joining them leaves at most 4,646,324 people (6.4% fewer records).</li>
+      <li><strong>Accuracy on the labelled test set:</strong> precision 91.9%, recall 87.6%, F1 89.7%, accuracy 88.6% on 414 labelled pairs. The rules were tuned on this set, so these figures are optimistic. There are no labels for the rest of the run.</li>
+      <li><strong>Not human:</strong> 1,579 merged groups (5,592 AuthorIds) have organisation or consortium names, such as European Food Safety Authority. They are labelled <code>not_human</code>, not removed.</li>
+      <li><strong>Where it lives:</strong> BigQuery dataset <code>ocean-tech-adv-analytics-c-tfs.author_disambiguation</code>, with the run number on every row. See "How the data connects in BigQuery".</li>
+    </ul>
+  </ac:rich-text-body>
+</ac:structured-macro>
+
+<hr />
+
+<h2>Key terms</h2>
+
+<table>
+  <tbody>
+    <tr><th>Term</th><th>What it means</th></tr>
+    <tr><td><strong>AuthorId</strong></td><td>The ID AIRAK gives an author record. One researcher can have several.</td></tr>
+    <tr><td><strong>Profile</strong></td><td>One AuthorId with its papers, career years, coauthors and ORCID.</td></tr>
+    <tr><td><strong>Stub</strong></td><td>A profile with 3 papers or fewer. It can be an unmerged piece of a larger career.</td></tr>
+    <tr><td><strong>Merged group</strong></td><td>AuthorIds the rules join into one person.</td></tr>
+    <tr><td><strong>Uncertain</strong></td><td>The rules could not decide. The profiles stay separate.</td></tr>
+    <tr><td><strong>Micro, meso, macro community</strong></td><td>Levels of the Leiden grouping of the person network. A shared micro community is the closest.</td></tr>
+    <tr><td><strong>Shared small organisation</strong></td><td>An organisation listed by 2 to 100 AuthorIds with the same name. Very large institutions are ignored.</td></tr>
+    <tr><td><strong>Run number</strong></td><td>The person-network run timestamp (<code>20261124_141337</code>). It names the source tables and is stored on every output row.</td></tr>
+  </tbody>
+</table>
+
+<hr />
+
+<h2>How the method works (v7)</h2>
+
+<ol>
+  <li><strong>Find repeated names.</strong> Only AuthorIds that share an exact name (ignoring capitals and spaces) are compared. Names that look like collaborations, consortia or panels are excluded first (1,968 names).</li>
+  <li><strong>Find candidate pairs.</strong> A pair is compared only if it has some link: a shared paper, a shared coauthor, a citation, ORCIDs on both, the same micro community, or a shared small organisation in the same meso community. Pairs with no link are never compared.</li>
+  <li><strong>Decide each pair.</strong> The rules below are applied in order. The first rule that fits wins.</li>
+  <li><strong>Join matches into groups.</strong> Strong matches are applied first, then medium ones, heaviest evidence first. A join that would put a pair already judged different into one group is blocked (84,424 blocked in this run).</li>
+</ol>
+
+<h3>Decision rules, in the order they are applied</h3>
+
+<table>
+  <tbody>
+    <tr><th>#</th><th>Condition</th><th>Verdict</th><th>Strength</th></tr>
+    <tr><td>1</td><td>Different ORCIDs</td><td>Different people</td><td>Strong</td></tr>
+    <tr><td>2</td><td>Same ORCID</td><td>Same person</td><td>Strong</td></tr>
+    <tr><td>3</td><td>They share a paper, and the smaller profile has 3 papers or fewer or both sit in one micro community</td><td>Same person</td><td>Medium</td></tr>
+    <tr><td>4</td><td>The larger profile cites a stub</td><td>Same person</td><td>Strong</td></tr>
+    <tr><td>5</td><td>A stub cites the larger profile, they share 3 or more coauthors, and their career years overlap</td><td>Same person</td><td>Medium</td></tr>
+    <tr><td>6</td><td>A stub shares 3 or more coauthors with the other profile, and their career years overlap</td><td>Same person</td><td>Medium</td></tr>
+    <tr><td>7</td><td>Both profiles have 10 or more papers and share no paper, coauthor or citation</td><td>Different people</td><td>Medium</td></tr>
+    <tr><td>8</td><td>Same micro community plus another link (coauthor, citation or shared small organisation), at any size</td><td>Same person</td><td>Medium</td></tr>
+    <tr><td>9</td><td>Same meso community plus a shared small organisation</td><td>Uncertain (scored, not merged)</td><td>Weak</td></tr>
+    <tr><td>10</td><td>Anything else</td><td>Uncertain</td><td>Weak</td></tr>
+  </tbody>
+</table>
+
+<h3>Settings</h3>
+
+<table>
+  <tbody>
+    <tr><th>Setting</th><th>Value</th><th>What it does</th></tr>
+    <tr><td>Stub limit</td><td>3 papers</td><td>Only very short profiles can be absorbed by one citation or shared paper.</td></tr>
+    <tr><td>Substantial career</td><td>10 papers</td><td>Two long careers with nothing in common are called different people.</td></tr>
+    <tr><td>Shared coauthors</td><td>3</td><td>Guards against namesakes who share one or two collaborators.</td></tr>
+    <tr><td>Shared small organisation</td><td>2 to 100 AuthorIds</td><td>Very large institutions match too many unrelated people.</td></tr>
+  </tbody>
+</table>
+
+<p>Four options are switched off because they are not validated: merging on the same micro community alone, merging on same meso plus organisation, blocking a stub from joining two sizeable profiles (it cut recall by about 6 points), and merging two long profiles on shared coauthors alone (tested, and it lowered precision on every split of the labelled set).</p>
+
+<h3>Versions</h3>
+
+<table>
+  <tbody>
+    <tr><th>Version</th><th>What changed</th></tr>
+    <tr><td>v1</td><td>First whole-run version. Rules used ORCID, shared papers, citations and coauthors, with no community or organisation evidence. 125,619 merged groups, 288,412 AuthorIds.</td></tr>
+    <tr><td>v2</td><td>Added same micro community plus shared small organisation. Blocked joins of known-different pairs. Excluded collaboration, consortium and panel names.</td></tr>
+    <tr><td>v3</td><td>Dropped shared organisation from that rule. Shared paper became medium strength.</td></tr>
+    <tr><td>v4</td><td>Chosen as best on a dev and holdout split of the labelled set. Same micro plus another link merges at any size. A shared paper counts only for a stub or a same-micro pair. Test set: precision 91.5%, recall 87.6%, F1 89.5%.</td></tr>
+    <tr><td>v5, v6</td><td>Tuning variants tested against v4. Not adopted.</td></tr>
+    <tr><td><strong>v7 (current)</strong></td><td>As v4, plus a scored but not merged rule for same meso plus shared small organisation. Merged groups went from 237,174 to 237,194.</td></tr>
+  </tbody>
+</table>
+
+<hr />
+
+<h2>Results</h2>
+
+<h3>Whole run (v7, run 20261124_141337)</h3>
+
+<table>
+  <tbody>
+    <tr><th>Measure</th><th>Result</th></tr>
+    <tr><td>AuthorIds in repeated names</td><td>4,962,243</td></tr>
+    <tr><td>Repeated names</td><td>1,096,879</td></tr>
+    <tr><td>Names excluded (collaboration, consortium, panel)</td><td>1,968 (0.18% of names)</td></tr>
+    <tr><td>Names scored</td><td>374,697 (34.2%). The rest had no candidate link, so they were never compared.</td></tr>
+    <tr><td>Names with at least one merge</td><td>163,513 (14.9% of names)</td></tr>
+    <tr><td>Merged groups</td><td>237,194</td></tr>
+    <tr><td>AuthorIds in merged groups</td><td>553,113 (11.1%)</td></tr>
+    <tr><td>Records absorbed</td><td>315,919 (6.4%)</td></tr>
+    <tr><td>People after (upper bound)</td><td>4,646,324 (93.6% of before)</td></tr>
+    <tr><td>Joins blocked</td><td>84,424</td></tr>
+  </tbody>
+</table>
+
+<h3>Size of the merged groups</h3>
+
+<table>
+  <tbody>
+    <tr><th>AuthorIds in the group</th><th>Groups</th><th>Share</th></tr>
+    <tr><td>2</td><td>198,392</td><td>83.6%</td></tr>
+    <tr><td>3 to 4</td><td>31,661</td><td>13.4%</td></tr>
+    <tr><td>5 to 9</td><td>6,044</td><td>2.5%</td></tr>
+    <tr><td>10 to 24</td><td>997</td><td>0.4%</td></tr>
+    <tr><td>25 to 99</td><td>96</td><td>0.04%</td></tr>
+    <tr><td>100 or more</td><td>4</td><td>0.002%</td></tr>
+  </tbody>
+</table>
+
+<h3>Accuracy against the labelled test set</h3>
+
+<p>The test set is 414 labelled pairs (234 same person, 180 different). A pair counts as merged when both AuthorIds end up in one group. Labels came from a weighted score plus a web review. The rules were tuned on this same set, so the figures are optimistic. The metrics are stored by run and version in <code>test_set_metrics</code>.</p>
+
+<table>
+  <tbody>
+    <tr><th>Measure</th><th>v7</th><th>How it is worked out</th></tr>
+    <tr><td>Pairs merged</td><td>223</td><td>205 right, 18 wrong</td></tr>
+    <tr><td>Same-person pairs missed</td><td>29</td><td>Labelled same, not merged</td></tr>
+    <tr><td>Different pairs kept apart</td><td>162</td><td>Labelled different, not merged</td></tr>
+    <tr><td><strong>Precision</strong></td><td><strong>91.9%</strong></td><td>Right merges divided by all merges</td></tr>
+    <tr><td><strong>Recall</strong></td><td><strong>87.6%</strong></td><td>Right merges divided by all same-person pairs</td></tr>
+    <tr><td><strong>F1</strong></td><td><strong>89.7%</strong></td><td>Balance of precision and recall</td></tr>
+    <tr><td><strong>Accuracy</strong></td><td><strong>88.6%</strong></td><td>Right merges plus correctly kept apart, divided by 414</td></tr>
+  </tbody>
+</table>
+
+<ac:structured-macro ac:name="note">
+  <ac:parameter ac:name="title">What the whole run does not show</ac:parameter>
+  <ac:rich-text-body>
+    <p>The 414 pairs are the only labels. Precision and recall for the other 5.5 million scored pairs are unknown, and 65.8% of repeated names were never compared.</p>
+  </ac:rich-text-body>
+</ac:structured-macro>
+
+<h3>Not human names</h3>
+
+<p>Some large groups are organisations, not people. A keyword list (authority, commission, committee, institute, university, initiative, study, cohort, consortium and similar) labels them <code>not_human</code>. The labels are stored in BigQuery and the merges are not changed.</p>
+
+<table>
+  <tbody>
+    <tr><th>Label</th><th>Groups</th><th>AuthorIds</th></tr>
+    <tr><td>person</td><td>235,615</td><td>547,521</td></tr>
+    <tr><td>not_human</td><td>1,579</td><td>5,592</td></tr>
+  </tbody>
+</table>
+
+<table>
+  <tbody>
+    <tr><th>Largest groups</th><th>AuthorIds</th><th>Label</th></tr>
+    <tr><td>European Food Safety Authority</td><td>432</td><td>not_human</td></tr>
+    <tr><td>M. Ablikim</td><td>236</td><td>person</td></tr>
+    <tr><td>for the Alzheimer's Disease Neuroimaging Initiative</td><td>197</td><td>not_human</td></tr>
+    <tr><td>Chih-Ping Chen</td><td>110</td><td>person</td></tr>
+    <tr><td>Yan Li</td><td>88 (40,563 papers)</td><td>person</td></tr>
+  </tbody>
+</table>
+
+<hr />
+
+<h2>How the data connects in BigQuery</h2>
+
+<p>The rules read AIRAK and the person-network run tables. They write only to the dataset <code>ocean-tech-adv-analytics-c-tfs.author_disambiguation</code> (EU). Nothing in the source tables is changed.</p>
+
+<ac:structured-macro ac:name="code">
+  <ac:parameter ac:name="language">text</ac:parameter>
+  <ac:plain-text-body><![CDATA[READ (not changed)
+  ocean-breeze-tier-1.airak
+    PublicationAuthor (AuthorId, PublicationId), Publication, PublicationCitation,
+    AuthorOrganization, Organization, AuthorSource (ORCID)
+  ocean-tech-adv-analytics-c-tfs.raw_citation_network_data_person
+    pub_metadata_raw_person_<run>      author_id, int_id, name
+    classification_raw_person_<run>    int_id, micro, meso, macro
+    cit_links_raw_person_<run>         int_id1, int_id2, weight
+          |
+          |  src/author_identity.py  (rules 1 to 10)
+          v
+WRITE  ocean-tech-adv-analytics-c-tfs.author_disambiguation
+  author_disambiguation   one row per AuthorId in a merged group
+      key: run_timestamp, version, author_id        group_id, name_type
+          |  run_timestamp, version, group_id
+  group_name_type         one row per merged group
+      key: run_timestamp, version, group_id         name_type, matched_keyword
+          |  run_timestamp, version
+  test_set_metrics        one row per run and version
+      key: run_timestamp, version                   precision, recall, F1, accuracy
+]]></ac:plain-text-body>
+</ac:structured-macro>
+
+<table>
+  <tbody>
+    <tr><th>Table</th><th>One row is</th><th>Rows now</th><th>Join keys</th></tr>
+    <tr><td><code>author_disambiguation</code></td><td>One AuthorId inside a merged group. Columns: <code>run_timestamp</code>, <code>version</code>, <code>group_id</code>, <code>name</code>, <code>author_id</code>, <code>papers</code>, <code>years</code>, <code>orcid</code>, <code>coauthors</code>, <code>name_type</code></td><td>553,113</td><td><code>author_id</code> = AIRAK <code>AuthorId</code>. <code>run_timestamp</code> is the suffix of the person-network tables.</td></tr>
+    <tr><td><code>group_name_type</code></td><td>One merged group, with <code>group_size</code>, <code>total_papers</code>, <code>name_type</code> and the keyword that matched</td><td>237,194</td><td><code>run_timestamp</code>, <code>version</code>, <code>group_id</code></td></tr>
+    <tr><td><code>test_set_metrics</code></td><td>One run and version, with the confusion counts, precision, recall, F1, accuracy and group counts</td><td>1 (v7)</td><td><code>run_timestamp</code>, <code>version</code></td></tr>
+  </tbody>
+</table>
+
+<ul>
+  <li><strong>Only merged AuthorIds are stored.</strong> An AuthorId missing from <code>author_disambiguation</code> was kept separate, or never compared.</li>
+  <li><strong>Several versions can sit in one table.</strong> Filter on <code>run_timestamp</code> and <code>version</code>, as in the examples below.</li>
+  <li><strong>Personal data.</strong> The tables hold researcher names and ORCIDs. Limit access and do not copy them out of BigQuery.</li>
+</ul>
+
+<h3>Example queries</h3>
+
+<p>Accuracy and the size of the result for each run and version:</p>
+
+<ac:structured-macro ac:name="code">
+  <ac:parameter ac:name="language">sql</ac:parameter>
+  <ac:plain-text-body><![CDATA[SELECT m.run_timestamp, m.version, m.precision_pct, m.recall_pct, m.f1_pct, m.accuracy_pct,
+       COUNT(DISTINCT d.group_id) AS merged_groups,
+       COUNTIF(d.name_type = 'not_human') AS not_human_authorids
+FROM `ocean-tech-adv-analytics-c-tfs.author_disambiguation.test_set_metrics` m
+JOIN `ocean-tech-adv-analytics-c-tfs.author_disambiguation.author_disambiguation` d
+  USING (run_timestamp, version)
+GROUP BY 1, 2, 3, 4, 5, 6;]]></ac:plain-text-body>
+</ac:structured-macro>
+
+<p>Publications for each merged person group (AuthorIds that are not organisations):</p>
+
+<ac:structured-macro ac:name="code">
+  <ac:parameter ac:name="language">sql</ac:parameter>
+  <ac:plain-text-body><![CDATA[SELECT d.group_id, d.name, COUNT(DISTINCT pa.PublicationId) AS publications
+FROM `ocean-tech-adv-analytics-c-tfs.author_disambiguation.author_disambiguation` d
+JOIN `ocean-breeze-tier-1.airak.PublicationAuthor` pa ON pa.AuthorId = d.author_id
+WHERE d.run_timestamp = '20261124_141337' AND d.version = 'v7' AND d.name_type = 'person'
+GROUP BY d.group_id, d.name
+ORDER BY publications DESC
+LIMIT 20;]]></ac:plain-text-body>
+</ac:structured-macro>
+
+<p>Community labels from the same run for each merged AuthorId:</p>
+
+<ac:structured-macro ac:name="code">
+  <ac:parameter ac:name="language">sql</ac:parameter>
+  <ac:plain-text-body><![CDATA[SELECT DISTINCT d.group_id, d.author_id, c.micro, c.meso, c.macro
+FROM `ocean-tech-adv-analytics-c-tfs.author_disambiguation.author_disambiguation` d
+JOIN `ocean-tech-adv-analytics-c-tfs.raw_citation_network_data_person.pub_metadata_raw_person_20261124_141337` m
+  ON m.author_id = d.author_id
+JOIN `ocean-tech-adv-analytics-c-tfs.raw_citation_network_data_person.classification_raw_person_20261124_141337` c
+  ON c.int_id = m.int_id
+WHERE d.run_timestamp = '20261124_141337' AND d.version = 'v7'
+LIMIT 20;]]></ac:plain-text-body>
+</ac:structured-macro>
+
+<hr />
+
+<h2>Limits</h2>
+
+<ul>
+  <li><strong>Exact names only.</strong> Spelling variants, initials and hyphens are not matched.</li>
+  <li><strong>Most names are never compared.</strong> 34.2% of repeated names were scored. The rest had no shared paper, coauthor, citation, ORCID or community link.</li>
+  <li><strong>Common names merge too much.</strong> Yan Li joins 88 AuthorIds with 40,563 papers. The not human label does not fix this, because those are people.</li>
+  <li><strong>The keyword list is not complete.</strong> An organisation name without one of the words is still labelled person.</li>
+  <li><strong>A stub can join two long profiles.</strong> Blocking it cut recall by about 6 points, so it is allowed.</li>
+  <li><strong>The labelled set is small and was used for tuning.</strong> Whole-run precision and recall are not measured.</li>
+  <li><strong>Source data moved on.</strong> AIRAK changed after the run, so results describe the data as read for run <code>20261124_141337</code>.</li>
+</ul>
+
+<hr />
+
+<h2>Next steps</h2>
+
+<ol>
+  <li><strong>Label a sample of pairs outside the test set.</strong> This gives a measured whole-run precision and recall, and checks the same meso plus organisation rule before it is allowed to merge.</li>
+  <li><strong>Restore organisation-only matches outside the same meso community.</strong> A version 3 change stopped fetching them.</li>
+  <li><strong>Review the largest person groups.</strong> Start with common names such as Yan Li, Yi Wang and Lei Zhang.</li>
+  <li><strong>Store a full mapping.</strong> Add the unmerged AuthorIds so every AuthorId has a person group.</li>
+  <li><strong>Decide whether to exclude not human names before scoring.</strong> That would be a new version and a full rerun.</li>
+</ol>
+
+<hr />
+
+<h2>Where the work lives</h2>
+
+<table>
+  <tbody>
+    <tr><th>Item</th><th>Location</th></tr>
+    <tr><td>Decision rules and checks</td><td><code>src/author_identity.py</code></td></tr>
+    <tr><td>Whole-run report build</td><td><code>build_author_identity_report_v4.py</code> in the author identity outputs folder, run with the version tag</td></tr>
+    <tr><td>BigQuery output</td><td><code>ocean-tech-adv-analytics-c-tfs.author_disambiguation</code></td></tr>
+    <tr><td>Page source</td><td><code>docs/confluence-author-disambiguation-v7.storage.html</code></td></tr>
+  </tbody>
+</table>
+
+<hr />
+
+<ac:structured-macro ac:name="expand">
+  <ac:parameter ac:name="title">Earlier proof of concept (run 20261023_114612)</ac:parameter>
+  <ac:rich-text-body>
+__EARLIER_POC__
+  </ac:rich-text-body>
+</ac:structured-macro>
+
+<p><em>Disclaimer: This page was created with AI assistance.</em></p>
