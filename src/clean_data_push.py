@@ -643,9 +643,11 @@ def push_journals(
 def validate_clean_data(bq: bigquery.Client, run_timestamp: str) -> None:
     """Fail if leiden_output tables do not match the declared columns.
 
-    Checks name, type and mode for every declared field, in order. papers is
-    required; communities/journals are checked when the table exists (they
-    are left unchanged when a run has no labels or journal summary).
+    Checks name, type and mode for every declared field, in any order:
+    BigQuery appends fields added after a table was created at the end, so
+    an older table can hold exactly the right columns in a different order.
+    papers is required; communities/journals are checked when the table
+    exists (they are left unchanged when a run has no labels or summary).
     """
     problems: list[str] = []
     for table, fields, required in (
@@ -668,9 +670,11 @@ def validate_clean_data(bq: bigquery.Client, run_timestamp: str) -> None:
             for f in existing.schema
         ]
         want = [(name, typ, mode) for name, typ, mode in fields]
-        if got != want:
+        if sorted(got) != sorted(want):
+            missing = [field for field in want if field not in got]
+            extra = [field for field in got if field not in want]
             problems.append(
-                f"{fq}: schema mismatch\n    want: {want}\n    got:  {got}"
+                f"{fq}: schema mismatch\n    missing: {missing}\n    extra:   {extra}"
             )
         else:
             log.info("  validate: %s columns ok (%s fields)", fq, len(want))

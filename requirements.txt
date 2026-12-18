@@ -1,8 +1,12 @@
 google-cloud-bigquery
 igraph
+openai
+openpyxl
 leidenalg
 numpy
 pandas
+pandas-gbq
 plotly
+python-dotenv
 scikit-learn
 scipy
