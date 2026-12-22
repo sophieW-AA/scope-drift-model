@@ -41,7 +41,7 @@ REPO = Path(__file__).resolve().parent.parent
 if load_dotenv is not None:
     load_dotenv(REPO / ".env", override=True)
 
-BQ_BILL_PROJECT = "ocean-tech-adv-analytics-c-esf"
+BQ_BILL_PROJECT = "ocean-tech-adv-analytics-c-tfs"
 BQ_PROJECT = "ocean-tech-adv-analytics-c-tfs"
 BQ_DATASET = "raw_citation_network_data"
 # Labels live in the raw dataset (legacy runs: taxonomy_labelling; copy_run

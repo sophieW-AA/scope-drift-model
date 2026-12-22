@@ -103,8 +103,9 @@ def setup_logging(run_timestamp: str) -> Path:
     return log_path
 
 
-# BigQuery projects
-PROJECT_BILL = "ocean-tech-adv-analytics-c-esf"
+# BigQuery projects. Billing/job project is c-tfs; PROJECT_DATA stays c-esf
+# because the fw_taxonomy dataset lives there (read cross-project).
+PROJECT_BILL = "ocean-tech-adv-analytics-c-tfs"
 PROJECT_DATA = "ocean-tech-adv-analytics-c-esf"
 BQ_SRC_PROJECT = "ocean-tech-adv-analytics-c-tfs"
 BQ_SRC_DATASET = "raw_citation_network_data"
