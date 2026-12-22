@@ -25,7 +25,7 @@ from __future__ import annotations
 from google.api_core.exceptions import NotFound
 from google.cloud import bigquery
 
-BILL_PROJECT = "ocean-tech-adv-analytics-p-usr"
+BILL_PROJECT = "ocean-tech-adv-analytics-c-tfs"
 PROJECT = "ocean-tech-adv-analytics-c-tfs"
 DEST = f"{PROJECT}.clean_views"
 LABELS = f"{PROJECT}.raw_citation_network_data"

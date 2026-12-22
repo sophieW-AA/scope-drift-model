@@ -55,7 +55,7 @@ import pandas_gbq
 # ---------------------------------------------------------------------------
 # Config — mirrors scope_drift_airak_global.py so results are comparable
 # ---------------------------------------------------------------------------
-BQ_PROJECT = "ocean-tech-adv-analytics-p-usr"
+BQ_PROJECT = "ocean-tech-adv-analytics-c-tfs"
 AIRAK_DATASET = "ocean-breeze-tier-1.airak"
 pandas_gbq.context.location = "EU"
 FRONTIERS_PUBLISHER_ID = 1563368095744

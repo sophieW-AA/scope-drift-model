@@ -34,7 +34,7 @@ from types import SimpleNamespace
 
 from google.cloud import bigquery
 
-BQ_READ_PROJECT = "ocean-tech-adv-analytics-p-usr"
+BQ_READ_PROJECT = "ocean-tech-adv-analytics-c-tfs"
 AIRAK = "ocean-breeze-tier-1.airak"
 PERSON_DATASET = "ocean-tech-adv-analytics-c-tfs.raw_citation_network_data_person"
 

@@ -56,7 +56,7 @@ from pathlib import Path
 
 from google.cloud import bigquery
 
-BQ_READ_PROJECT = "ocean-tech-adv-analytics-p-usr"
+BQ_READ_PROJECT = "ocean-tech-adv-analytics-c-tfs"
 AIRAK_DATASET = "ocean-breeze-tier-1.airak"
 BQ_DEST_PROJECT = "ocean-tech-adv-analytics-c-tfs"
 BQ_DEST_DATASET = "raw_citation_network_data_person"
