@@ -600,9 +600,10 @@ BQ_DEST_DATASET = "raw_citation_network_data"
 
 # PyArrow's `string` type uses 32-bit offsets, so one column cannot exceed 2 GiB.
 # pandas_gbq's parquet loader casts large_string back to string and raises
-# ArrowInvalid once a global export's titles pass that. Its chunksize argument
-# is ignored on the parquet path, so the split below is the load that works.
-_STRING_LOAD_BUDGET = 1024**3
+# ArrowInvalid ("input array too large") once a global export's titles pass
+# that. Its chunksize argument is ignored on the parquet path. The budget is
+# well under 2 GiB because a sample underestimates a slice of long titles.
+_STRING_LOAD_BUDGET = 256 * 1024**2
 
 
 def _estimated_utf8_bytes(series: pd.Series) -> int:
@@ -615,8 +616,22 @@ def _estimated_utf8_bytes(series: pd.Series) -> int:
     sample = sample[sample.notna()]
     if sample.empty:
         return 0
-    mean_bytes = sample.map(lambda value: len(str(value).encode("utf-8"))).mean()
-    return int(mean_bytes * n)
+    sizes = sample.map(lambda value: len(str(value).encode("utf-8")))
+    # The high end of the sample, so one slice of long titles still fits.
+    typical = float(sizes.quantile(0.95))
+    return int(typical * n)
+
+
+def _string_limit_error(exc: BaseException) -> bool:
+    current: BaseException | None = exc
+    seen: set[int] = set()
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        text = str(current)
+        if "input array too large" in text or "large_string" in text:
+            return True
+        current = current.__cause__
+    return False
 
 
 def _load_chunk_rows(df: pd.DataFrame) -> int:
@@ -631,17 +646,34 @@ def _load_chunk_rows(df: pd.DataFrame) -> int:
     return max(1, int(n * _STRING_LOAD_BUDGET / widest))
 
 
+def _to_gbq(df: pd.DataFrame, table: str, if_exists: str) -> None:
+    """Load one frame. A slice of long titles is split until it fits."""
+    try:
+        pandas_gbq.to_gbq(
+            df,
+            table,
+            project_id=BQ_DEST_PROJECT,
+            if_exists=if_exists,
+        )
+    except Exception as exc:
+        if not _string_limit_error(exc) or len(df) < 2:
+            raise
+        mid = len(df) // 2
+        log.warning(
+            "  %s: %s rows hit the parquet string limit; splitting in half",
+            table,
+            f"{len(df):,}",
+        )
+        _to_gbq(df.iloc[:mid], table, if_exists)
+        _to_gbq(df.iloc[mid:], table, "append")
+
+
 def upload_dataframe(df: pd.DataFrame, table: str) -> None:
     """Replace a BigQuery table, splitting string columns that exceed 2 GiB."""
     n = len(df)
     chunk_rows = _load_chunk_rows(df) if n else n
     if n == 0 or chunk_rows >= n:
-        pandas_gbq.to_gbq(
-            df,
-            table,
-            project_id=BQ_DEST_PROJECT,
-            if_exists="replace",
-        )
+        _to_gbq(df, table, "replace")
         return
     parts = math.ceil(n / chunk_rows)
     log.info(
@@ -653,11 +685,10 @@ def upload_dataframe(df: pd.DataFrame, table: str) -> None:
         f"{chunk_rows:,}",
     )
     for part, start in enumerate(range(0, n, chunk_rows), start=1):
-        pandas_gbq.to_gbq(
+        _to_gbq(
             df.iloc[start : start + chunk_rows],
             table,
-            project_id=BQ_DEST_PROJECT,
-            if_exists="replace" if start == 0 else "append",
+            "replace" if start == 0 else "append",
         )
         log.info(
             "  %s: chunk %s/%s (%s rows)",
