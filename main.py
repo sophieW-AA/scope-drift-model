@@ -35,22 +35,11 @@ import os
 import shutil
 import subprocess
 import sys
+from collections import deque
 from datetime import datetime, timedelta
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent
-
-DEFAULT_JOURNALS = [
-    "Frontiers in Neurorobotics",
-    "Frontiers in Earth Science",
-    "Frontiers in Surgery",
-    "Frontiers in Aging Neuroscience",
-    "Frontiers in Environmental Science",
-    "Frontiers in Chemistry",
-    "Frontiers in Materials",
-    "Frontiers in Robotics and AI",
-]
-
 
 def load_dotenv(path: Path) -> None:
     # .env wins over the launching shell: a stale OPENAI_API_KEY left in a
@@ -77,9 +66,35 @@ def run_step(
     print(f"\n{'=' * 60}")
     print(f"[{name}] {' '.join(cmd)}")
     print(f"{'=' * 60}\n", flush=True)
-    result = subprocess.run(cmd, cwd=str(REPO), env=env)
-    if result.returncode != 0:
-        raise SystemExit(f"[{name}] failed with exit code {result.returncode}")
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            cwd=str(REPO),
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            bufsize=1,
+        )
+    except OSError as exc:
+        raise SystemExit(f"[{name}] could not start: {exc}") from exc
+    tail: deque[str] = deque(maxlen=40)
+    assert proc.stdout is not None
+    for line in proc.stdout:
+        sys.stdout.write(line)
+        sys.stdout.flush()
+        stored = line.rstrip("\n")
+        if len(stored) > 500:
+            stored = stored[:500] + " …"
+        tail.append(stored)
+    returncode = proc.wait()
+    if returncode != 0:
+        reason = "\n".join(tail).strip() or "(no output)"
+        raise SystemExit(
+            f"[{name}] failed with exit code {returncode}\n\nLast output:\n{reason}"
+        )
     print(f"\n[{name}] OK", flush=True)
 
 
@@ -107,8 +122,11 @@ def parse_args() -> argparse.Namespace:
     )
     p.add_argument(
         "--journals",
-        default=",".join(DEFAULT_JOURNALS),
-        help="Comma-separated journal names for the scope step.",
+        default="",
+        help=(
+            "Comma-separated journal names for the scope step. "
+            "Omit this for a global-market run (no journal list)."
+        ),
     )
     p.add_argument(
         "--journals-file",
@@ -138,11 +156,10 @@ def parse_args() -> argparse.Namespace:
         default="global",
         choices=["ego", "full", "global"],
         help=(
-            "Network mode (default: global — every citation in the year "
+            "Network mode (default: global market — every citation in the year "
             "window, no journal filter). Paper export also accepts ego and "
-            "full (full seeds from Frontiers journals and expands to related "
-            "journals). Person export: global for every citation in the year "
-            "window; pass full for the Frontiers journal window."
+            "full, which need JOURNAL_IDS. Person export: global is the "
+            "global market; pass full for a journal window (also needs JOURNAL_IDS)."
         ),
     )
     p.add_argument(
@@ -318,8 +335,12 @@ def base_env(args: argparse.Namespace, timestamp: str) -> dict[str, str]:
     if args.journals_file:
         env["JOURNALS_FILE"] = args.journals_file
         env.pop("JOURNALS", None)
-    elif args.journals:
-        env["JOURNALS"] = args.journals
+    elif (args.journals or "").strip():
+        env["JOURNALS"] = args.journals.strip()
+        env.pop("JOURNALS_FILE", None)
+    else:
+        env.pop("JOURNALS", None)
+        env.pop("JOURNALS_FILE", None)
 
     # Unified dashboard scope defaults (match run_pipeline.ipynb Step 3)
     env.setdefault("SCOPE_LLM_BORDERLINE_ENABLED", "1")
@@ -341,7 +362,8 @@ def run_person(args: argparse.Namespace, env: dict[str, str], timestamp: str) ->
     if args.network_mode == "ego":
         raise SystemExit(
             "A person network does not support --network-mode ego. "
-            "Use --network-mode global, or omit the flag for the Frontiers journal window."
+            "Omit the flag for the global market, or pass --network-mode full "
+            "with JOURNAL_IDS for a journal window."
         )
     env["NETWORK_ENTITY"] = "person"
     if args.person_seed_all_years and not args.person_seed_author_ids:
@@ -378,6 +400,8 @@ def run_person(args: argparse.Namespace, env: dict[str, str], timestamp: str) ->
 
     print("Mode:         person network")
     print(f"Network mode: {env['NETWORK_MODE']}")
+    if env["NETWORK_MODE"] == "global":
+        print("Market:       global (no journal filter)")
     print(f"Authors:      {env['PERSON_AUTHOR_ROLES']}")
     if env["NETWORK_MODE"] == "country":
         print(f"Countries:    {env['PERSON_SEED_COUNTRIES']}")
@@ -478,6 +502,8 @@ def run_both(args: argparse.Namespace, timestamp: str) -> None:
     """
     print("Mode:         paper + person (concurrent)")
     print(f"RUN_TIMESTAMP={timestamp} (shared by both branches)")
+    if args.network_mode == "global":
+        print("Market:       global (no journal filter)")
     print("Paper:        raw_citation_network_data -> leiden_output")
     print("Person:       raw_citation_network_data_person (+ disambiguation)")
 
@@ -554,6 +580,9 @@ def main() -> None:
     print(f"Mode:         {' + '.join(parts) + ' + ' if parts else ''}pipeline")
     print(f"RUN_TIMESTAMP={timestamp}")
     print(f"CLUSTER_LEVEL={args.cluster_level}")
+    print(f"Network mode: {args.network_mode}")
+    if args.network_mode == "global":
+        print("Market:       global (no journal filter)")
     if args.citation_enrichment:
         through = args.end_year or "the source run's end year"
         print(
@@ -571,9 +600,11 @@ def main() -> None:
             "(pass --citation-enrichment to add papers by what they cite)"
         )
     if args.journals_file:
-        print(f"JOURNALS_FILE={args.journals_file}")
+        print(f"Scope journals file: {args.journals_file}")
+    elif (args.journals or "").strip():
+        print(f"Scope journals: {args.journals.strip()}")
     else:
-        print(f"JOURNALS={env.get('JOURNALS', '')}")
+        print("Scope journals: none (global market)")
 
     if args.export:
         export_env = env.copy()

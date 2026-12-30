@@ -21,7 +21,7 @@ Usage
     python src/person_network_export.py
 
 Optional env vars (same defaults as cwts_export.py):
-    NETWORK_MODE            journal_window (default), global, seed, or country
+    NETWORK_MODE            global (default, global market), journal_window, seed, or country
     PERSON_AUTHOR_ROLES     all (default) or first_last
     PERSON_SEED_AUTHOR_IDS  comma-separated AIRAK AuthorIds, required for seed
     PERSON_SEED_COUNTRIES   comma-separated ISO alpha-3 codes, required for country
@@ -32,8 +32,9 @@ Optional env vars (same defaults as cwts_export.py):
     RUN_TIMESTAMP           default now, YYYYMMDD_HHMMSS
     TEMPORAL_DECAY_TAU      default 5.0
 
-journal_window keeps both papers inside JOURNAL_IDS. global keeps every
-citation whose citing and cited papers were both published in the year window.
+global (the default) is the global market: every citation whose citing and
+cited papers were both published in the year window, with no journal filter.
+journal_window keeps both papers inside JOURNAL_IDS.
 seed starts with the selected authors' papers and keeps an induced citation
 network around them. country does the same, starting from papers that list an
 organization in PERSON_SEED_COUNTRIES. Each hop adds papers cited by the
@@ -65,7 +66,7 @@ FIRST_LAST_WEIGHT = 1.0
 MIDDLE_WEIGHT = 0.25
 DECAY_FLOOR = 0.01
 
-NETWORK_MODE = (os.environ.get("NETWORK_MODE") or "journal_window").strip().lower()
+NETWORK_MODE = (os.environ.get("NETWORK_MODE") or "global").strip().lower()
 if NETWORK_MODE not in ("journal_window", "global", "seed", "country"):
     raise SystemExit(
         "Person NETWORK_MODE must be journal_window, global, seed, or country, "
@@ -138,25 +139,17 @@ log = logging.getLogger(__name__)
 
 
 def journal_ids() -> list[int]:
-    """Same journal list as the paper export, without importing that script.
+    """Journal ids for journal_window. There is no built-in journal list.
 
-    Importing cwts_export.py would configure its own logging first and swallow
-    this script's log file. Read JOURNAL_IDS from the environment, and otherwise
-    reuse the default string literal in cwts_export.py.
+    The default network is the global market, which does not call this.
     """
     raw = os.environ.get("JOURNAL_IDS", "").strip()
-    if not raw:
-        source = Path(__file__).with_name("cwts_export.py").read_text(encoding="utf-8")
-        match = re.search(
-            r'JOURNAL_IDS_OVERRIDE = os\.environ\.get\(\s*"JOURNAL_IDS",\s*"([^"]+)"',
-            source,
-        )
-        if not match:
-            raise SystemExit("Could not read the default JOURNAL_IDS from cwts_export.py")
-        raw = match.group(1).strip()
     ids = [int(part.strip()) for part in raw.split(",") if part.strip()]
     if not ids:
-        raise SystemExit("JOURNAL_IDS is empty")
+        raise SystemExit(
+            "journal_window needs JOURNAL_IDS. "
+            "Leave it unset and use NETWORK_MODE=global for the global market."
+        )
     return ids
 
 
@@ -457,7 +450,9 @@ def main() -> None:
     log.info("Person citation network")
     log.info("  mode               : %s", NETWORK_MODE)
     log.info("  years              : %s-%s", START_YEAR, END_YEAR)
-    if NETWORK_MODE in ("global", "seed", "country"):
+    if NETWORK_MODE == "global":
+        log.info("  market             : global (no journal filter)")
+    elif NETWORK_MODE in ("seed", "country"):
         log.info("  journals           : no journal filter")
     else:
         log.info("  journals           : %s", f"{len(ids):,}")

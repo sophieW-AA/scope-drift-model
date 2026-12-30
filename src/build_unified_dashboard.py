@@ -149,15 +149,9 @@ SCOPE_DISTANCE_FACTOR = float(os.environ.get("SCOPE_DISTANCE_FACTOR", "1.25"))
 SCOPE_DISTANCE_PERCENTILE = float(os.environ.get("SCOPE_DISTANCE_PERCENTILE", "95"))
 LAYOUT_SEED = int(os.environ.get("LAYOUT_SEED", "42"))
 
-# Default journals. JOURNALS_FILE (one name per line) wins over JOURNALS
-# (comma-separated). A file is required when a name itself contains a comma.
-_DEFAULT_JOURNALS = [
-    "Frontiers in Immunology",
-    "Frontiers in Public Health",
-    "Frontiers in Medicine",
-    "Frontiers in Oncology",
-    "Frontiers in Psychology",
-]
+# JOURNALS_FILE (one name per line) wins over JOURNALS (comma-separated).
+# A file is required when a name itself contains a comma. With neither set,
+# the run is the global market and journal scoring is skipped.
 
 
 def _load_journals() -> list[str]:
@@ -171,7 +165,7 @@ def _load_journals() -> list[str]:
     override = os.environ.get("JOURNALS", "").strip()
     if override:
         return [name.strip() for name in override.split(",") if name.strip()]
-    return list(_DEFAULT_JOURNALS)
+    return []
 
 
 def _journal_query_config():
@@ -4713,6 +4707,17 @@ def main():
     log.info(f"HTML dashboards: {SCOPE_HTML_ENABLED}")
     if SCOPE_HTML_ENABLED:
         log.info(f"Output dir: {OUTPUT_DIR}")
+
+    if not JOURNALS:
+        log.info(
+            "Scope journals: none. This run is the global market; "
+            "pass --journals to score titles."
+        )
+        log.info("=" * 60)
+        log.info("Done!")
+        log.info("=" * 60)
+        return
+    log.info("Scope journals: %s", f"{len(JOURNALS):,}")
 
     log.info("\n[LOAD] Loading GPT labels …")
     GPT_LABELS_ALL = load_gpt_labels_all()

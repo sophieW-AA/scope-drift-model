@@ -22,11 +22,10 @@ Usage
 
 
 Optional env vars (all have defaults):
-    TOP_N_JOURNALS          int   default 5
-    JOURNAL_IDS             str   comma-separated IDs, overrides TOP_N_JOURNALS
+    JOURNAL_IDS             str   comma-separated IDs, required for ego and full
     START_YEAR              int   default 2021
     END_YEAR                int   default 2025
-    NETWORK_MODE            str   "ego" | "full" | "global" (default "global")
+    NETWORK_MODE            str   "global" (default, global market) | "ego" | "full"
     ENABLE_EDGE_WEIGHTS     bool  default true
     TEMPORAL_DECAY_TAU      float default 5.0
     SELF_CITE_JOURNAL_WEIGHT float default 0.5
@@ -60,19 +59,9 @@ AIRAK_DATASET = "ocean-breeze-tier-1.airak"
 pandas_gbq.context.location = "EU"
 FRONTIERS_PUBLISHER_ID = 1563368095744
 
-TOP_N_JOURNALS = int(
-    os.environ.get("TOP_N_JOURNALS", "5")
-)  # these ones are test journals
-# JOURNAL_IDS_OVERRIDE = os.environ.get(
-#     "JOURNAL_IDS",
-#     "1675037245440,1589137899520,2336462209024,2774548873217,120259084288,764504178688,1005022347264,558345748481",
-# ).strip()
-
-# this is every frontiers journal
-JOURNAL_IDS_OVERRIDE = os.environ.get(
-    "JOURNAL_IDS",
-    "8589934592,17179869184,34359738368,42949672960,42949672961,51539607552,68719476736,103079215104,103079215105,120259084288,188978561024,188978561025,223338299392,231928233984,283467841536,300647710720,326417514496,343597383680,352187318272,386547056640,446676598784,446676598785,455266533376,463856467968,481036337152,489626271744,498216206336,532575944704,541165879296,549755813888,549755814587,558345748480,558345748481,601295421440,609885356032,618475290624,618475290625,635655159808,644245094400,695784701952,695784701953,704374636544,704374636545,764504178688,781684047872,781684047873,790273982464,798863917056,807453851648,807453851649,816043786240,824633720832,841813590016,876173328385,901943132724,910533066752,910533066753,936302870528,936302870529,944892805120,953482739712,979252543489,987842478080,987842478081,996432412673,1005022347264,1005022347265,1013612281856,1039382085632,1108101562368,1108101562369,1125281431552,1151051235328,1151051236101,1159641169920,1159641169921,1185410973696,1185410973697,1211180777472,1279900254208,1279900254209,1288490189606,1305670057984,1305670057985,1314259992576,1314259992577,1314259992578,1340029796352,1340029796353,1348619730944,1357209665536,1391569403904,1400159338496,1417339207680,1425929142272,1434519076864,1443109011456,1443109011457,1443109011458,1477468749824,1503238553600,1503238553601,1511828488192,1511828488193,1511828488196,1520418422784,1529008357376,1537598291968,1537598291969,1546188226560,1546188226561,1554778161152,1580547964928,1589137899520,1623497637888,1623497637889,1632087572480,1649267441665,1675037245440,1709396983808,1735166787584,1769526525952,1769526525953,1786706395136,1803886264320,1821066133504,1821066133505,1829656068096,1829656068097,1838246002688,1846835937280,1855425871872,1864015806464,1924145348608,1941325217792,1967095021568,1967095021569,1975684956160,1984274890752,2061584302080,2078764171264,2113123909632,2121713844224,2121713844225,2156073582592,2156073582593,2190433320960,2199023255552,2216203124736,2224793059328,2233382993920,2233382993921,2302102470656,2319282339840,2336462209024,2336462209025,2345052143616,2379411881984,2388001816576,2405181685760,2405181685761,2439541424128,2499670966272,2516850835456,2568390443008,2568390443009,2594160246784,2628519985152,2731599200256,2748779069440,2757369004032,2774548873216,2774548873217,2826088480769,2834678415360,2843268349952,2843268349953,2843268349954,2860448219136,2869038153728,2869038153729,2877628088320,2877628088321,2886218022912,2886218022913,2929167695872,2929167695873,2963527434240,2963527434241,2963527434242,2963527434243,2972117368832,2972117368834,3006477107200,3075196583936,3083786518528,3118146256896,3135326126080,3143916060672,3178275799040,3204045602816,3212635537408,3246995275776,3255585210368,3255585210369,3264175144960,3272765079552,3281355014144,3307124817920,3315714752512,3341484556288,3384434229248,3393024163840,3401614098432,3410204033024",
-).strip()
+# Empty unless JOURNAL_IDS is set. Ego and full need that list.
+# Global (the default) is the global market: no journal filter.
+JOURNAL_IDS_OVERRIDE = os.environ.get("JOURNAL_IDS", "").strip()
 
 
 START_YEAR = int(os.environ.get("START_YEAR", "2023"))
@@ -84,8 +73,8 @@ YEAR_RANGE = (START_YEAR, END_YEAR)
 
 NETWORK_MODE = os.environ.get("NETWORK_MODE", "global").strip().lower()
 if NETWORK_MODE not in ("ego", "full", "global"):
-    print(f"[WARNING] Unknown NETWORK_MODE '{NETWORK_MODE}', defaulting to 'full'")
-    NETWORK_MODE = "full"
+    print(f"[WARNING] Unknown NETWORK_MODE '{NETWORK_MODE}', defaulting to 'global'")
+    NETWORK_MODE = "global"
 
 ENABLE_EDGE_WEIGHTS = os.environ.get("ENABLE_EDGE_WEIGHTS", "true").lower() in (
     "1",
@@ -132,8 +121,13 @@ log.info(f"  AIRAK_DATASET           : {AIRAK_DATASET}")
 log.info(f"  NETWORK_MODE            : {NETWORK_MODE}")
 log.info(f"  START_YEAR              : {START_YEAR}")
 log.info(f"  END_YEAR                : {END_YEAR}")
-log.info(f"  TOP_N_JOURNALS          : {TOP_N_JOURNALS}")
-log.info(f"  JOURNAL_IDS_OVERRIDE    : {JOURNAL_IDS_OVERRIDE or '(none)'}")
+if NETWORK_MODE == "global":
+    log.info("  Market                  : global (no journal filter)")
+elif JOURNAL_IDS_OVERRIDE:
+    _n_journals = len([part for part in JOURNAL_IDS_OVERRIDE.split(",") if part.strip()])
+    log.info(f"  Journal filter          : {_n_journals} journals")
+else:
+    log.info("  Journal filter          : none")
 log.info(f"  ENABLE_EDGE_WEIGHTS     : {ENABLE_EDGE_WEIGHTS}")
 log.info(f"  TEMPORAL_DECAY_TAU      : {TEMPORAL_DECAY_TAU}")
 log.info(f"  SELF_CITE_JOURNAL_WEIGHT: {SELF_CITE_JOURNAL_WEIGHT}")
@@ -150,44 +144,30 @@ def bq_client() -> bigquery.Client:
     return bigquery.Client(project=BQ_PROJECT)
 
 
-def query_df(sql: str) -> pd.DataFrame:
-    return bq_client().query(sql).to_dataframe()
+def query_df(sql: str, params: list | None = None) -> pd.DataFrame:
+    job_config = None
+    if params:
+        job_config = bigquery.QueryJobConfig(query_parameters=params)
+    return bq_client().query(sql, job_config=job_config).to_dataframe()
+
+
+def _int_array(name: str, values) -> bigquery.ArrayQueryParameter:
+    """Pass ids as a query parameter so they are not written into the SQL text."""
+    return bigquery.ArrayQueryParameter(name, "INT64", [int(v) for v in values])
 
 
 # ---------------------------------------------------------------------------
-# Step 1: Identify target Frontiers journals
-# ---------------------------------------------------------------------------
-def get_top_frontiers_journals(n: int) -> list[int]:
-    log.info(f"Fetching top {n} Frontiers journals by publication count...")
-    q = f"""
-    SELECT j.JournalId
-    FROM `{AIRAK_DATASET}.Publication` p
-    JOIN `{AIRAK_DATASET}.Journal` j ON p.JournalId = j.JournalId
-    WHERE j.PublisherId = {FRONTIERS_PUBLISHER_ID}
-      AND p.PublishedYear BETWEEN {YEAR_RANGE[0]} AND {YEAR_RANGE[1]}
-    GROUP BY j.JournalId, j.DisplayName
-    ORDER BY COUNT(*) DESC
-    LIMIT {n}
-    """
-    df = query_df(q)
-    ids = df["JournalId"].tolist()
-    log.info(f"  Journal IDs: {ids}")
-    return ids
-
-
-# ---------------------------------------------------------------------------
-# Step 2: Frontiers publication IDs
+# Seed publication IDs (ego and full only)
 # ---------------------------------------------------------------------------
 def get_frontiers_pub_ids(journal_ids: list[int]) -> set[int]:
-    ids_str = ",".join(str(x) for x in journal_ids)
-    log.info("Fetching Frontiers publication IDs...")
+    log.info("Fetching seed publication IDs...")
     q = f"""
     SELECT PublicationId
     FROM `{AIRAK_DATASET}.Publication`
-    WHERE JournalId IN ({ids_str})
+    WHERE JournalId IN UNNEST(@journal_ids)
       AND PublishedYear BETWEEN {YEAR_RANGE[0]} AND {YEAR_RANGE[1]}
     """
-    df = query_df(q)
+    df = query_df(q, [_int_array("journal_ids", journal_ids)])
     pub_ids = set(df["PublicationId"].tolist())
     log.info(f"  {len(pub_ids):,} Frontiers publications")
     return pub_ids
@@ -204,21 +184,17 @@ def get_ego_network_edges(frontiers_pub_ids: set[int]) -> tuple[pd.DataFrame, se
 
     for i in range(0, len(ids_list), batch_size):
         batch = ids_list[i : i + batch_size]
-        ids_str = ",".join(str(x) for x in batch)
         batch_no = i // batch_size + 1
         n_batches = math.ceil(len(ids_list) / batch_size)
-        log.info(f"  Ego batch {batch_no}/{n_batches}...")
+        log.info(f"  Ego batch {batch_no}/{n_batches} ({len(batch):,} papers)...")
 
-        for direction, col_a, col_b in [
-            ("outgoing", "PublicationId", "CitedPublicationId"),
-            ("incoming", "CitedPublicationId", "PublicationId"),
-        ]:
+        for col_a in ("PublicationId", "CitedPublicationId"):
             q = f"""
             SELECT PublicationId AS src, CitedPublicationId AS tgt
             FROM `{AIRAK_DATASET}.PublicationCitation`
-            WHERE {col_a} IN ({ids_str})
+            WHERE {col_a} IN UNNEST(@pub_ids)
             """
-            all_edges.append(query_df(q))
+            all_edges.append(query_df(q, [_int_array("pub_ids", batch)]))
 
     df_edges = pd.concat(all_edges, ignore_index=True).drop_duplicates()
     log.info(f"  Raw edges: {len(df_edges):,}")
@@ -247,16 +223,14 @@ def get_ego_network_edges(frontiers_pub_ids: set[int]) -> tuple[pd.DataFrame, se
 # ---------------------------------------------------------------------------
 # Step 3a-bis: Global network edges (every paper published in the year range)
 # ---------------------------------------------------------------------------
-def get_global_network_edges(
-    frontiers_pub_ids: set[int],
-) -> tuple[pd.DataFrame, set[int]]:
+def get_global_network_edges() -> tuple[pd.DataFrame, set[int]]:
     """All citation edges where both endpoints were published in YEAR_RANGE.
 
-    No journal filter — this is the full publication graph for the window.
+    No journal filter. This is the global market for the year window.
     Warning: can be very large; pair with a narrow year range (e.g. 2025-2025).
     """
     log.info(
-        f"Building GLOBAL network for {YEAR_RANGE[0]}-{YEAR_RANGE[1]} "
+        f"Building global market network for {YEAR_RANGE[0]}-{YEAR_RANGE[1]} "
         f"(every publication, no journal filter)..."
     )
     q = f"""
@@ -269,11 +243,7 @@ def get_global_network_edges(
     """
     df_edges = query_df(q).drop_duplicates()
     final_nodes = set(df_edges["src"]) | set(df_edges["tgt"])
-    n_core = len(frontiers_pub_ids & final_nodes)
-    log.info(
-        f"  {len(df_edges):,} edges, {len(final_nodes):,} nodes "
-        f"({n_core:,} Frontiers core)"
-    )
+    log.info(f"  {len(df_edges):,} edges, {len(final_nodes):,} nodes")
     return df_edges, final_nodes
 
 
@@ -284,12 +254,12 @@ def get_full_network_edges(
     frontiers_pub_ids: set[int],
     journal_ids: list[int],
 ) -> tuple[pd.DataFrame, set[int], set[int]]:
-    log.info("Building full network (Frontiers + related journals)...")
-    ids_str = ",".join(str(x) for x in journal_ids)
+    log.info("Building full network (seed journals + related journals)...")
+    journal_param = [_int_array("journal_ids", journal_ids)]
 
     def find_related(direction_sql: str, label: str) -> pd.DataFrame:
-        log.info(f"  Finding journals {label} Frontiers...")
-        return query_df(direction_sql)
+        log.info(f"  Finding journals {label} the seed set...")
+        return query_df(direction_sql, journal_param)
 
     q_citing = f"""
     SELECT j.JournalId
@@ -297,10 +267,10 @@ def get_full_network_edges(
     JOIN `{AIRAK_DATASET}.Publication` p1 ON pc.PublicationId      = p1.PublicationId
     JOIN `{AIRAK_DATASET}.Publication` p2 ON pc.CitedPublicationId = p2.PublicationId
     JOIN `{AIRAK_DATASET}.Journal`     j  ON p1.JournalId          = j.JournalId
-    WHERE p2.JournalId IN ({ids_str})
+    WHERE p2.JournalId IN UNNEST(@journal_ids)
       AND p1.PublishedYear BETWEEN {YEAR_RANGE[0]} AND {YEAR_RANGE[1]}
       AND p2.PublishedYear BETWEEN {YEAR_RANGE[0]} AND {YEAR_RANGE[1]}
-      AND p1.JournalId NOT IN ({ids_str})
+      AND p1.JournalId NOT IN UNNEST(@journal_ids)
     GROUP BY j.JournalId
     HAVING COUNT(*) >= 50
     """
@@ -311,10 +281,10 @@ def get_full_network_edges(
     JOIN `{AIRAK_DATASET}.Publication` p1 ON pc.PublicationId      = p1.PublicationId
     JOIN `{AIRAK_DATASET}.Publication` p2 ON pc.CitedPublicationId = p2.PublicationId
     JOIN `{AIRAK_DATASET}.Journal`     j  ON p2.JournalId          = j.JournalId
-    WHERE p1.JournalId IN ({ids_str})
+    WHERE p1.JournalId IN UNNEST(@journal_ids)
       AND p1.PublishedYear BETWEEN {YEAR_RANGE[0]} AND {YEAR_RANGE[1]}
       AND p2.PublishedYear BETWEEN {YEAR_RANGE[0]} AND {YEAR_RANGE[1]}
-      AND p2.JournalId NOT IN ({ids_str})
+      AND p2.JournalId NOT IN UNNEST(@journal_ids)
     GROUP BY j.JournalId
     HAVING COUNT(*) >= 50
     """
@@ -325,19 +295,23 @@ def get_full_network_edges(
         df_cited_by["JournalId"].tolist()
     )
     all_j_ids = related_ids | set(journal_ids)
-    all_j_str = ",".join(str(x) for x in all_j_ids)
     log.info(
-        f"  {len(all_j_ids)} journals in network ({len(related_ids)} related + {len(journal_ids)} Frontiers)"
+        "  %s journals in network (%s related + %s seed)",
+        f"{len(all_j_ids):,}",
+        f"{len(related_ids):,}",
+        f"{len(journal_ids):,}",
     )
 
     # All publications from those journals
     q_pubs = f"""
     SELECT PublicationId
     FROM `{AIRAK_DATASET}.Publication`
-    WHERE JournalId IN ({all_j_str})
+    WHERE JournalId IN UNNEST(@journal_ids)
       AND PublishedYear BETWEEN {YEAR_RANGE[0]} AND {YEAR_RANGE[1]}
     """
-    all_pub_ids = set(query_df(q_pubs)["PublicationId"].tolist())
+    all_pub_ids = set(
+        query_df(q_pubs, [_int_array("journal_ids", all_j_ids)])["PublicationId"].tolist()
+    )
     log.info(f"  {len(all_pub_ids):,} publications")
 
     # Citation edges between those publications (batched)
@@ -348,17 +322,29 @@ def get_full_network_edges(
 
     for i in range(0, len(pub_list), batch_sz):
         batch = pub_list[i : i + batch_sz]
-        batch_str = ",".join(str(x) for x in batch)
-        log.info(f"  Citation batch {i // batch_sz + 1}/{n_batches}...")
+        log.info(
+            "  Citation batch %s/%s (%s papers)...",
+            i // batch_sz + 1,
+            n_batches,
+            f"{len(batch):,}",
+        )
         q = f"""
         SELECT pc.PublicationId AS src, pc.CitedPublicationId AS tgt
         FROM `{AIRAK_DATASET}.PublicationCitation` pc
         JOIN `{AIRAK_DATASET}.Publication` p ON pc.CitedPublicationId = p.PublicationId
-        WHERE pc.PublicationId IN ({batch_str})
-          AND p.JournalId IN ({all_j_str})
+        WHERE pc.PublicationId IN UNNEST(@pub_ids)
+          AND p.JournalId IN UNNEST(@journal_ids)
           AND p.PublishedYear BETWEEN {YEAR_RANGE[0]} AND {YEAR_RANGE[1]}
         """
-        all_edges.append(query_df(q))
+        all_edges.append(
+            query_df(
+                q,
+                [
+                    _int_array("pub_ids", batch),
+                    _int_array("journal_ids", all_j_ids),
+                ],
+            )
+        )
 
     df_edges = pd.concat(all_edges, ignore_index=True).drop_duplicates()
     final_nodes = set(df_edges["src"]) | set(df_edges["tgt"])
@@ -369,20 +355,75 @@ def get_full_network_edges(
 # ---------------------------------------------------------------------------
 # Step 4: Node metadata
 # ---------------------------------------------------------------------------
+def get_global_node_metadata() -> pd.DataFrame:
+    """Metadata for every citation endpoint in the year window.
+
+    The node set is the same as get_global_network_edges, found again in
+    BigQuery. No publication id list is sent or written into the query.
+    """
+    log.info(
+        "Fetching metadata for %s-%s (global market, no id list)...",
+        YEAR_RANGE[0],
+        YEAR_RANGE[1],
+    )
+    q = f"""
+    WITH nodes AS (
+      SELECT pc.PublicationId AS PublicationId
+      FROM `{AIRAK_DATASET}.PublicationCitation` pc
+      JOIN `{AIRAK_DATASET}.Publication` p1 ON pc.PublicationId = p1.PublicationId
+      JOIN `{AIRAK_DATASET}.Publication` p2 ON pc.CitedPublicationId = p2.PublicationId
+      WHERE p1.PublishedYear BETWEEN {YEAR_RANGE[0]} AND {YEAR_RANGE[1]}
+        AND p2.PublishedYear BETWEEN {YEAR_RANGE[0]} AND {YEAR_RANGE[1]}
+      UNION DISTINCT
+      SELECT pc.CitedPublicationId
+      FROM `{AIRAK_DATASET}.PublicationCitation` pc
+      JOIN `{AIRAK_DATASET}.Publication` p1 ON pc.PublicationId = p1.PublicationId
+      JOIN `{AIRAK_DATASET}.Publication` p2 ON pc.CitedPublicationId = p2.PublicationId
+      WHERE p1.PublishedYear BETWEEN {YEAR_RANGE[0]} AND {YEAR_RANGE[1]}
+        AND p2.PublishedYear BETWEEN {YEAR_RANGE[0]} AND {YEAR_RANGE[1]}
+    )
+    SELECT
+      p.PublicationId,
+      p.Title,
+      p.PublishedYear,
+      p.PublishedDate,
+      j.JournalId,
+      j.DisplayName AS JournalName,
+      j.PublisherId = {FRONTIERS_PUBLISHER_ID} AS IsFrontiers
+    FROM nodes n
+    JOIN `{AIRAK_DATASET}.Publication` p ON p.PublicationId = n.PublicationId
+    LEFT JOIN `{AIRAK_DATASET}.Journal` j ON p.JournalId = j.JournalId
+    """
+    df_meta = query_df(q)
+    n_core = int(df_meta["IsFrontiers"].fillna(False).sum())
+    log.info(f"  {len(df_meta):,} nodes ({n_core:,} Frontiers papers)")
+    return df_meta.set_index("PublicationId")
+
+
 def get_node_metadata(
     node_ids: set[int], frontiers_journal_ids: list[int]
 ) -> pd.DataFrame:
     log.info(f"Fetching metadata for {len(node_ids):,} nodes...")
     ids_list = list(node_ids)
     batch_sz = 20_000
-    n_batches = math.ceil(len(ids_list) / batch_sz)
-    j_ids_str = ",".join(str(x) for x in frontiers_journal_ids)
+    n_batches = math.ceil(len(ids_list) / batch_sz) or 1
+    if frontiers_journal_ids:
+        frontiers_sql = "j.JournalId IN UNNEST(@journal_ids)"
+    else:
+        frontiers_sql = f"j.PublisherId = {FRONTIERS_PUBLISHER_ID}"
     all_meta = []
 
     for i in range(0, len(ids_list), batch_sz):
         batch = ids_list[i : i + batch_sz]
-        ids_str = ",".join(str(x) for x in batch)
-        log.info(f"  Metadata batch {i // batch_sz + 1}/{n_batches}...")
+        log.info(
+            "  Metadata batch %s/%s (%s papers)...",
+            i // batch_sz + 1,
+            n_batches,
+            f"{len(batch):,}",
+        )
+        params = [_int_array("pub_ids", batch)]
+        if frontiers_journal_ids:
+            params.append(_int_array("journal_ids", frontiers_journal_ids))
         q = f"""
         SELECT
           p.PublicationId,
@@ -391,12 +432,12 @@ def get_node_metadata(
           p.PublishedDate,
           j.JournalId,
           j.DisplayName as JournalName,
-          CASE WHEN j.JournalId IN ({j_ids_str}) THEN TRUE ELSE FALSE END AS IsFrontiers
+          CASE WHEN {frontiers_sql} THEN TRUE ELSE FALSE END AS IsFrontiers
         FROM `{AIRAK_DATASET}.Publication` p
         LEFT JOIN `{AIRAK_DATASET}.Journal` j ON p.JournalId = j.JournalId
-        WHERE p.PublicationId IN ({ids_str})
+        WHERE p.PublicationId IN UNNEST(@pub_ids)
         """
-        all_meta.append(query_df(q))
+        all_meta.append(query_df(q, params))
 
     df_meta = pd.concat(all_meta, ignore_index=True)
     n_core = int(df_meta["IsFrontiers"].sum())
@@ -455,40 +496,47 @@ def get_bc_edges(
     log.info(
         f"Computing bibliographic coupling (min shared refs={BC_MIN_SHARED_REFS})..."
     )
-    j_ids_str = ",".join(str(x) for x in all_journal_ids)
     fr_list = list(frontiers_pub_ids)
     batch_sz = 20_000
-    n_batches = math.ceil(len(fr_list) / batch_sz)
+    n_batches = math.ceil(len(fr_list) / batch_sz) or 1
     all_bc = []
 
     for i in range(0, len(fr_list), batch_sz):
         batch = fr_list[i : i + batch_sz]
-        fr_str = ",".join(str(x) for x in batch)
-        log.info(f"  BC batch {i // batch_sz + 1}/{n_batches}...")
+        log.info(
+            "  BC batch %s/%s (%s papers)...",
+            i // batch_sz + 1,
+            n_batches,
+            f"{len(batch):,}",
+        )
+        params = [
+            _int_array("pub_ids", batch),
+            _int_array("journal_ids", all_journal_ids),
+        ]
         q = f"""
         WITH frontiers_refs AS (
           SELECT PublicationId, CitedPublicationId
           FROM `{AIRAK_DATASET}.PublicationCitation`
-          WHERE PublicationId IN ({fr_str})
+          WHERE PublicationId IN UNNEST(@pub_ids)
         ),
         network_refs AS (
           SELECT pc.PublicationId, pc.CitedPublicationId
           FROM `{AIRAK_DATASET}.PublicationCitation` pc
           JOIN `{AIRAK_DATASET}.Publication` p ON pc.PublicationId = p.PublicationId
-          WHERE p.JournalId IN ({j_ids_str})
+          WHERE p.JournalId IN UNNEST(@journal_ids)
             AND p.PublishedYear BETWEEN {YEAR_RANGE[0]} AND {YEAR_RANGE[1]}
         ),
         ref_counts_fr AS (
           SELECT PublicationId, COUNT(*) AS ref_count
           FROM `{AIRAK_DATASET}.PublicationCitation`
-          WHERE PublicationId IN ({fr_str})
+          WHERE PublicationId IN UNNEST(@pub_ids)
           GROUP BY PublicationId
         ),
         ref_counts_net AS (
           SELECT pc.PublicationId, COUNT(*) AS ref_count
           FROM `{AIRAK_DATASET}.PublicationCitation` pc
           JOIN `{AIRAK_DATASET}.Publication` p ON pc.PublicationId = p.PublicationId
-          WHERE p.JournalId IN ({j_ids_str})
+          WHERE p.JournalId IN UNNEST(@journal_ids)
             AND p.PublishedYear BETWEEN {YEAR_RANGE[0]} AND {YEAR_RANGE[1]}
           GROUP BY pc.PublicationId
         )
@@ -507,7 +555,7 @@ def get_bc_edges(
         GROUP BY fr.PublicationId, nr.PublicationId, rc_src.ref_count, rc_tgt.ref_count
         HAVING COUNT(*) >= {BC_MIN_SHARED_REFS}
         """
-        df_bc = query_df(q)
+        df_bc = query_df(q, params)
         if len(df_bc):
             all_bc.append(df_bc)
         log.info(f"    {len(df_bc):,} BC edges")
@@ -550,6 +598,75 @@ def merge_edges(df_direct: pd.DataFrame, df_bc: pd.DataFrame) -> pd.DataFrame:
 BQ_DEST_PROJECT = "ocean-tech-adv-analytics-c-tfs"
 BQ_DEST_DATASET = "raw_citation_network_data"
 
+# PyArrow's `string` type uses 32-bit offsets, so one column cannot exceed 2 GiB.
+# pandas_gbq's parquet loader casts large_string back to string and raises
+# ArrowInvalid once a global export's titles pass that. Its chunksize argument
+# is ignored on the parquet path, so the split below is the load that works.
+_STRING_LOAD_BUDGET = 1024**3
+
+
+def _estimated_utf8_bytes(series: pd.Series) -> int:
+    """Estimate UTF-8 size from a sample. Exact scan would copy the column."""
+    n = len(series)
+    if n == 0:
+        return 0
+    step = max(1, n // 20_000)
+    sample = series.iloc[::step]
+    sample = sample[sample.notna()]
+    if sample.empty:
+        return 0
+    mean_bytes = sample.map(lambda value: len(str(value).encode("utf-8"))).mean()
+    return int(mean_bytes * n)
+
+
+def _load_chunk_rows(df: pd.DataFrame) -> int:
+    n = len(df)
+    widest = 0
+    for column in df.columns:
+        series = df[column]
+        if series.dtype == object or pd.api.types.is_string_dtype(series):
+            widest = max(widest, _estimated_utf8_bytes(series))
+    if widest <= _STRING_LOAD_BUDGET:
+        return n
+    return max(1, int(n * _STRING_LOAD_BUDGET / widest))
+
+
+def upload_dataframe(df: pd.DataFrame, table: str) -> None:
+    """Replace a BigQuery table, splitting string columns that exceed 2 GiB."""
+    n = len(df)
+    chunk_rows = _load_chunk_rows(df) if n else n
+    if n == 0 or chunk_rows >= n:
+        pandas_gbq.to_gbq(
+            df,
+            table,
+            project_id=BQ_DEST_PROJECT,
+            if_exists="replace",
+        )
+        return
+    parts = math.ceil(n / chunk_rows)
+    log.info(
+        "  %s: a string column is over the parquet load limit; "
+        "uploading %s rows in %s chunks of %s",
+        table,
+        f"{n:,}",
+        parts,
+        f"{chunk_rows:,}",
+    )
+    for part, start in enumerate(range(0, n, chunk_rows), start=1):
+        pandas_gbq.to_gbq(
+            df.iloc[start : start + chunk_rows],
+            table,
+            project_id=BQ_DEST_PROJECT,
+            if_exists="replace" if start == 0 else "append",
+        )
+        log.info(
+            "  %s: chunk %s/%s (%s rows)",
+            table,
+            part,
+            parts,
+            f"{min(chunk_rows, n - start):,}",
+        )
+
 
 # ---------------------------------------------------------------------------
 # Step 6: Upload CWTS tables to BigQuery (no lasting local data files)
@@ -583,12 +700,7 @@ def write_cwts_files(
     log.info(f"  pubs            : {len(pubs_df):,} rows  ({n_core:,} Frontiers)")
 
     if upload_to_bq:
-        pandas_gbq.to_gbq(
-            pubs_df,
-            f"{BQ_DEST_DATASET}.pubs_raw_{timestamp}",
-            project_id=BQ_DEST_PROJECT,
-            if_exists="replace",
-        )
+        upload_dataframe(pubs_df, f"{BQ_DEST_DATASET}.pubs_raw_{timestamp}")
         log.info(f"  → BigQuery: {BQ_DEST_DATASET}.pubs_raw_{timestamp}")
 
     # 2. pub_metadata
@@ -616,14 +728,12 @@ def write_cwts_files(
             }
         )
     pub_metadata_df = pd.DataFrame(meta_rows)
+    del meta_rows
     log.info(f"  pub_metadata    : {len(pub_metadata_df):,} rows")
 
     if upload_to_bq:
-        pandas_gbq.to_gbq(
-            pub_metadata_df,
-            f"{BQ_DEST_DATASET}.pub_metadata_raw_{timestamp}",
-            project_id=BQ_DEST_PROJECT,
-            if_exists="replace",
+        upload_dataframe(
+            pub_metadata_df, f"{BQ_DEST_DATASET}.pub_metadata_raw_{timestamp}"
         )
         log.info(f"  → BigQuery: {BQ_DEST_DATASET}.pub_metadata_raw_{timestamp}")
 
@@ -655,11 +765,8 @@ def write_cwts_files(
         cit_links_bq = cit_links_df.rename(
             columns={"src_int": "int_id1", "tgt_int": "int_id2"}
         )
-        pandas_gbq.to_gbq(
-            cit_links_bq,
-            f"{BQ_DEST_DATASET}.cit_links_raw_{timestamp}",
-            project_id=BQ_DEST_PROJECT,
-            if_exists="replace",
+        upload_dataframe(
+            cit_links_bq, f"{BQ_DEST_DATASET}.cit_links_raw_{timestamp}"
         )
         log.info(f"  → BigQuery: {BQ_DEST_DATASET}.cit_links_raw_{timestamp}")
 
@@ -679,50 +786,60 @@ def main():
         log.info(f"  Edge weights: {'ON' if ENABLE_EDGE_WEIGHTS else 'OFF'}")
         log.info("=" * 60)
 
-        # Step 1: journals
-        if JOURNAL_IDS_OVERRIDE:
-            journal_ids = [
-                int(x.strip()) for x in JOURNAL_IDS_OVERRIDE.split(",") if x.strip()
-            ]
-            log.info(f"Using specified journal IDs: {journal_ids}")
-        else:
-            journal_ids = get_top_frontiers_journals(TOP_N_JOURNALS)
+        journal_ids: list[int] = []
+        frontiers_pub_ids: set[int] = set()
+        all_journal_ids: set[int] = set()
 
-        # Step 2: Frontiers pub IDs
-        frontiers_pub_ids = get_frontiers_pub_ids(journal_ids)
-
-        # Step 3: Citation network
-        all_journal_ids = set(journal_ids)
-        if NETWORK_MODE == "full":
-            df_edges, final_nodes, all_journal_ids = get_full_network_edges(
-                frontiers_pub_ids, journal_ids
+        if NETWORK_MODE == "global":
+            log.info(
+                "Market: global (every publication in the year window, no journal filter)"
             )
-        elif NETWORK_MODE == "global":
-            df_edges, final_nodes = get_global_network_edges(frontiers_pub_ids)
+            df_edges, final_nodes = get_global_network_edges()
             # No bounded journal set in global mode — BC's `JournalId IN (...)`
             # filter would be meaningless and the cross-join would explode.
             if ENABLE_BC_EDGES:
                 log.warning(
-                    "Global mode: disabling bibliographic-coupling edges "
+                    "Global market: disabling bibliographic-coupling edges "
                     "(no journal scope; query would be unbounded)."
                 )
                 globals()["ENABLE_BC_EDGES"] = False
         else:
-            df_edges, final_nodes = get_ego_network_edges(frontiers_pub_ids)
+            if not JOURNAL_IDS_OVERRIDE:
+                raise SystemExit(
+                    "ego and full need JOURNAL_IDS. "
+                    "Leave it unset and use NETWORK_MODE=global for the global market."
+                )
+            journal_ids = [
+                int(x.strip()) for x in JOURNAL_IDS_OVERRIDE.split(",") if x.strip()
+            ]
+            log.info("Journal filter: %s journals", f"{len(journal_ids):,}")
+            frontiers_pub_ids = get_frontiers_pub_ids(journal_ids)
+            all_journal_ids = set(journal_ids)
+            if NETWORK_MODE == "full":
+                df_edges, final_nodes, all_journal_ids = get_full_network_edges(
+                    frontiers_pub_ids, journal_ids
+                )
+            else:
+                df_edges, final_nodes = get_ego_network_edges(frontiers_pub_ids)
 
-        # Frontiers papers with no citation edge never appear as endpoints.
-        # Keep them as nodes so they get an int_id. Do not invent edges;
-        # Leiden still drops isolates when largest_component_only is true.
-        isolated = frontiers_pub_ids - final_nodes
-        if isolated:
-            log.info(
-                "Including %s Frontiers papers with no citation edges",
-                f"{len(isolated):,}",
-            )
-        final_nodes = final_nodes | frontiers_pub_ids
+            # Seed papers with no citation edge never appear as endpoints.
+            # Keep them as nodes so they get an int_id. Do not invent edges;
+            # Leiden still drops isolates when largest_component_only is true.
+            isolated = frontiers_pub_ids - final_nodes
+            if isolated:
+                log.info(
+                    "Including %s seed papers with no citation edges",
+                    f"{len(isolated):,}",
+                )
+            final_nodes = final_nodes | frontiers_pub_ids
 
-        # Step 4: Node metadata (year + journal — needed for weights)
-        node_lookup = get_node_metadata(final_nodes, journal_ids)
+        # Step 4: Node metadata (year + journal — needed for weights).
+        # Global market looks the nodes up in BigQuery again, so the query
+        # text never contains a publication id list.
+        if NETWORK_MODE == "global":
+            node_lookup = get_global_node_metadata()
+        else:
+            node_lookup = get_node_metadata(final_nodes, journal_ids)
 
         # Step 5: Edge weights
         if ENABLE_EDGE_WEIGHTS:
@@ -748,7 +865,7 @@ def main():
             "network_mode": NETWORK_MODE,
             "start_year": START_YEAR,
             "end_year": END_YEAR,
-            "top_n_journals": TOP_N_JOURNALS,
+            "top_n_journals": 0,
             "journal_ids": json.dumps(journal_ids),
             "edge_weighting_enabled": ENABLE_EDGE_WEIGHTS,
             "temporal_decay_tau": TEMPORAL_DECAY_TAU,
@@ -759,11 +876,8 @@ def main():
             "total_edges": len(df_edges),
         }
         metadata_df = pd.DataFrame([metadata_row])
-        pandas_gbq.to_gbq(
-            metadata_df,
-            f"{BQ_DEST_DATASET}.run_metadata_{RUN_TIMESTAMP}",
-            project_id=BQ_DEST_PROJECT,
-            if_exists="replace",
+        upload_dataframe(
+            metadata_df, f"{BQ_DEST_DATASET}.run_metadata_{RUN_TIMESTAMP}"
         )
         log.info(f"  → BigQuery: {BQ_DEST_DATASET}.run_metadata_{RUN_TIMESTAMP}")
 
