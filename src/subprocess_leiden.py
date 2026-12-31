@@ -122,19 +122,49 @@ log.info("  LINKS_TABLE             : %s", links_table)
 
 client = bigquery.Client(project=BQ_PROJECT)
 
-pubs_df = client.query(
-    f"SELECT int_id, core_pub FROM `{BQ_PROJECT}.{BQ_DATASET}.{pubs_table}` "
-    f"ORDER BY int_id"
-).to_dataframe()
 
-log.info("pubs_df loaded successfully")
+def java_heap() -> str:
+    """Heap for the jar. Leave RAM for the OS, or honour JAVA_XMX (for example 700g)."""
+    override = (os.environ.get("JAVA_XMX") or "").strip()
+    if override:
+        return override if override.startswith("-Xmx") else f"-Xmx{override}"
+    if sys.platform.startswith("linux"):
+        try:
+            mem_kb = 0
+            for line in Path("/proc/meminfo").read_text(encoding="utf-8").splitlines():
+                if line.startswith("MemTotal:"):
+                    mem_kb = int(line.split()[1])
+                    break
+            # The file cache is reclaimable. Keep 16 GB for the OS.
+            heap_gb = max(8, (mem_kb // 1024 // 1024) - 16)
+            return f"-Xmx{heap_gb}g"
+        except (OSError, ValueError):
+            pass
+    return "-Xmx350g"
 
-cit_links_df = client.query(
-    f"SELECT int_id1, int_id2, weight FROM `{BQ_PROJECT}.{BQ_DATASET}.{links_table}` "
-    f"ORDER BY int_id1, int_id2"
-).to_dataframe()
 
-log.info("cit_links_df loaded successfully")
+def write_query_tsv(sql: str, path: str, columns: list[str], float_columns: set[str]) -> int:
+    """Stream a query to a tab file. The link table does not fit in memory twice."""
+    log.info("Writing %s", path)
+    rows = client.query(sql, location="EU").result(page_size=200_000)
+    written = 0
+    with open(path, "w", encoding="utf-8", newline="\n") as handle:
+        for row in rows:
+            parts = []
+            for column in columns:
+                value = row[column]
+                if column in float_columns:
+                    parts.append(f"{float(value):.6f}")
+                else:
+                    parts.append(str(int(value)))
+            handle.write("\t".join(parts))
+            handle.write("\n")
+            written += 1
+            if written % 5_000_000 == 0:
+                log.info("  %s rows written to %s", f"{written:,}", path)
+    log.info("  %s rows written to %s", f"{written:,}", path)
+    return written
+
 
 # --- Plain text files for the CWTS jar (cleaned up after upload) ---
 # Per-entity, per-run directory: a paper and a person Leiden can then run
@@ -145,29 +175,33 @@ pubs_path = os.path.join(INPUT_DIR, "pubs.txt")
 cit_links_path = os.path.join(INPUT_DIR, "cit_links.txt")
 classification_path = os.path.join(INPUT_DIR, "classification.txt")
 
-pubs_df.to_csv(pubs_path, sep="\t", index=False, header=False)
-cit_links_df.to_csv(
-    cit_links_path, sep="\t", index=False, header=False, float_format="%.6f"
+write_query_tsv(
+    f"SELECT int_id, core_pub FROM `{BQ_PROJECT}.{BQ_DATASET}.{pubs_table}` "
+    f"ORDER BY int_id",
+    pubs_path,
+    ["int_id", "core_pub"],
+    set(),
 )
-
+write_query_tsv(
+    f"SELECT int_id1, int_id2, weight FROM `{BQ_PROJECT}.{BQ_DATASET}.{links_table}` "
+    f"ORDER BY int_id1, int_id2",
+    cit_links_path,
+    ["int_id1", "int_id2", "weight"],
+    {"weight"},
+)
 log.info("temp files created for leiden")
-
-# The Java process needs the memory used by these frames. Keeping hundreds of
-# millions of links alive in Python can otherwise force Java into the paging
-# file even after the input text has been written.
-del pubs_df
-del cit_links_df
 gc.collect()
-log.info("released BigQuery dataframes before starting leiden")
 
 jar_path = Path(__file__).resolve().parent / "publicationclassification.jar"
 if not jar_path.exists():
     raise SystemExit(f"Missing CWTS jar: {jar_path}")
 
+heap = java_heap()
+log.info("Java heap: %s", heap)
 result = subprocess.run(
     [
         "java",
-        "-Xmx350g",
+        heap,
         "-cp",
         str(jar_path),
         "nl.cwts.publicationclassification.run.PublicationClassificationCreator",

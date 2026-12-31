@@ -384,11 +384,8 @@ def get_global_node_metadata() -> pd.DataFrame:
     )
     SELECT
       p.PublicationId,
-      p.Title,
       p.PublishedYear,
-      p.PublishedDate,
       j.JournalId,
-      j.DisplayName AS JournalName,
       j.PublisherId = {FRONTIERS_PUBLISHER_ID} AS IsFrontiers
     FROM nodes n
     JOIN `{AIRAK_DATASET}.Publication` p ON p.PublicationId = n.PublicationId
@@ -427,11 +424,8 @@ def get_node_metadata(
         q = f"""
         SELECT
           p.PublicationId,
-          p.Title,
           p.PublishedYear,
-          p.PublishedDate,
           j.JournalId,
-          j.DisplayName as JournalName,
           CASE WHEN {frontiers_sql} THEN TRUE ELSE FALSE END AS IsFrontiers
         FROM `{AIRAK_DATASET}.Publication` p
         LEFT JOIN `{AIRAK_DATASET}.Journal` j ON p.JournalId = j.JournalId
@@ -598,110 +592,267 @@ def merge_edges(df_direct: pd.DataFrame, df_bc: pd.DataFrame) -> pd.DataFrame:
 BQ_DEST_PROJECT = "ocean-tech-adv-analytics-c-tfs"
 BQ_DEST_DATASET = "raw_citation_network_data"
 
-# PyArrow's `string` type uses 32-bit offsets, so one column cannot exceed 2 GiB.
-# pandas_gbq's parquet loader casts large_string back to string and raises
-# ArrowInvalid ("input array too large") once a global export's titles pass
-# that. Its chunksize argument is ignored on the parquet path. The budget is
-# well under 2 GiB because a sample underestimates a slice of long titles.
-_STRING_LOAD_BUDGET = 256 * 1024**2
-
-
-def _estimated_utf8_bytes(series: pd.Series) -> int:
-    """Estimate UTF-8 size from a sample. Exact scan would copy the column."""
-    n = len(series)
-    if n == 0:
-        return 0
-    step = max(1, n // 20_000)
-    sample = series.iloc[::step]
-    sample = sample[sample.notna()]
-    if sample.empty:
-        return 0
-    sizes = sample.map(lambda value: len(str(value).encode("utf-8")))
-    # The high end of the sample, so one slice of long titles still fits.
-    typical = float(sizes.quantile(0.95))
-    return int(typical * n)
-
-
-def _string_limit_error(exc: BaseException) -> bool:
-    current: BaseException | None = exc
-    seen: set[int] = set()
-    while current is not None and id(current) not in seen:
-        seen.add(id(current))
-        text = str(current)
-        if "input array too large" in text or "large_string" in text:
-            return True
-        current = current.__cause__
-    return False
-
-
-def _load_chunk_rows(df: pd.DataFrame) -> int:
-    n = len(df)
-    widest = 0
-    for column in df.columns:
-        series = df[column]
-        if series.dtype == object or pd.api.types.is_string_dtype(series):
-            widest = max(widest, _estimated_utf8_bytes(series))
-    if widest <= _STRING_LOAD_BUDGET:
-        return n
-    return max(1, int(n * _STRING_LOAD_BUDGET / widest))
-
-
-def _to_gbq(df: pd.DataFrame, table: str, if_exists: str) -> None:
-    """Load one frame. A slice of long titles is split until it fits."""
-    try:
-        pandas_gbq.to_gbq(
-            df,
-            table,
-            project_id=BQ_DEST_PROJECT,
-            if_exists=if_exists,
-        )
-    except Exception as exc:
-        if not _string_limit_error(exc) or len(df) < 2:
-            raise
-        mid = len(df) // 2
-        log.warning(
-            "  %s: %s rows hit the parquet string limit; splitting in half",
-            table,
-            f"{len(df):,}",
-        )
-        _to_gbq(df.iloc[:mid], table, if_exists)
-        _to_gbq(df.iloc[mid:], table, "append")
+# pandas_gbq ignores chunksize on the parquet path, and one parquet string
+# column cannot pass 2 GiB. Slice first so each load stays under that limit.
+_LOAD_CHUNK_ROWS = 250_000
 
 
 def upload_dataframe(df: pd.DataFrame, table: str) -> None:
-    """Replace a BigQuery table, splitting string columns that exceed 2 GiB."""
+    """Replace a BigQuery table, in fixed-size parquet chunks."""
     n = len(df)
-    chunk_rows = _load_chunk_rows(df) if n else n
-    if n == 0 or chunk_rows >= n:
-        _to_gbq(df, table, "replace")
+    if n == 0:
+        pandas_gbq.to_gbq(df, table, project_id=BQ_DEST_PROJECT, if_exists="replace")
         return
-    parts = math.ceil(n / chunk_rows)
+    parts = math.ceil(n / _LOAD_CHUNK_ROWS)
     log.info(
-        "  %s: a string column is over the parquet load limit; "
-        "uploading %s rows in %s chunks of %s",
+        "  %s: uploading %s rows in %s chunks of %s",
         table,
         f"{n:,}",
         parts,
-        f"{chunk_rows:,}",
+        f"{_LOAD_CHUNK_ROWS:,}",
     )
-    for part, start in enumerate(range(0, n, chunk_rows), start=1):
-        _to_gbq(
-            df.iloc[start : start + chunk_rows],
+    for part, start in enumerate(range(0, n, _LOAD_CHUNK_ROWS), start=1):
+        pandas_gbq.to_gbq(
+            df.iloc[start : start + _LOAD_CHUNK_ROWS],
             table,
-            "replace" if start == 0 else "append",
+            project_id=BQ_DEST_PROJECT,
+            if_exists="replace" if start == 0 else "append",
         )
         log.info(
             "  %s: chunk %s/%s (%s rows)",
             table,
             part,
             parts,
-            f"{min(chunk_rows, n - start):,}",
+            f"{min(_LOAD_CHUNK_ROWS, n - start):,}",
         )
 
 
 # ---------------------------------------------------------------------------
 # Step 6: Upload CWTS tables to BigQuery (no lasting local data files)
 # ---------------------------------------------------------------------------
+def materialize_pub_metadata(id_map: pd.DataFrame, timestamp: str) -> None:
+    """Write pub_metadata from the id map joined to Publication and Journal.
+
+    int_id is the only value that does not already exist in BigQuery. Title,
+    journal, date, and the Frontiers flag are filled in by the query, so the
+    text columns never pass through a Parquet upload.
+    """
+    map_table = f"{BQ_DEST_DATASET}.pub_id_map_{timestamp}"
+    meta_table = f"{BQ_DEST_DATASET}.pub_metadata_raw_{timestamp}"
+    upload_dataframe(id_map, map_table)
+
+    if NETWORK_MODE != "global" and JOURNAL_IDS_OVERRIDE:
+        journal_ids = [
+            int(part.strip())
+            for part in JOURNAL_IDS_OVERRIDE.split(",")
+            if part.strip()
+        ]
+        frontiers_expr = "j.JournalId IN UNNEST(@journal_ids)"
+        params = [_int_array("journal_ids", journal_ids)]
+    else:
+        frontiers_expr = f"j.PublisherId = {FRONTIERS_PUBLISHER_ID}"
+        params = []
+
+    sql = f"""
+    CREATE OR REPLACE TABLE `{BQ_PROJECT}.{meta_table}` AS
+    SELECT
+      m.int_id,
+      m.pub_id,
+      IF({frontiers_expr}, 1, 0) AS is_frontiers,
+      TRIM(REPLACE(
+        COALESCE(NULLIF(j.DisplayName, ''), CAST(j.JournalId AS STRING), ''),
+        CHR(9), ' '
+      )) AS journal,
+      COALESCE(
+        NULLIF(TRIM(COALESCE(
+          CAST(p.PublishedDate AS STRING),
+          CAST(p.PublishedYear AS STRING),
+          ''
+        )), ''),
+        '0000-01-01'
+      ) AS date,
+      TRIM(REPLACE(REPLACE(COALESCE(p.Title, ''), CHR(9), ' '), CHR(10), ' ')) AS title
+    FROM `{BQ_PROJECT}.{map_table}` m
+    LEFT JOIN `{AIRAK_DATASET}.Publication` p ON p.PublicationId = m.pub_id
+    LEFT JOIN `{AIRAK_DATASET}.Journal` j ON p.JournalId = j.JournalId
+    """
+    client = bq_client()
+    try:
+        job_config = bigquery.QueryJobConfig(query_parameters=params) if params else None
+        client.query(sql, job_config=job_config, location="EU").result()
+        counts = list(
+            client.query(
+                f"""
+                SELECT COUNT(*) AS n, SUM(is_frontiers) AS n_frontiers
+                FROM `{BQ_PROJECT}.{meta_table}`
+                """,
+                location="EU",
+            ).result()
+        )[0]
+    finally:
+        client.delete_table(f"{BQ_PROJECT}.{map_table}", not_found_ok=True)
+    log.info(
+        "  pub_metadata    : %s rows (%s Frontiers), built in BigQuery",
+        f"{counts.n:,}",
+        f"{int(counts.n_frontiers or 0):,}",
+    )
+    log.info(f"  → BigQuery: {meta_table}")
+
+
+def materialize_global_network() -> tuple[int, int, int]:
+    """Build the global-market tables in BigQuery.
+
+    The node ids, titles, and citation links never come down to Python.
+    int_id is ROW_NUMBER() of the sorted publication id, which is the same
+    order write_cwts_files used. Returns (nodes, directed edges, link rows).
+    """
+    if ENABLE_EDGE_WEIGHTS and TEMPORAL_DECAY_TAU <= 0:
+        raise SystemExit("TEMPORAL_DECAY_TAU must be positive")
+
+    pubs_table = f"{BQ_DEST_DATASET}.pubs_raw_{RUN_TIMESTAMP}"
+    links_table = f"{BQ_DEST_DATASET}.cit_links_raw_{RUN_TIMESTAMP}"
+    meta_table = f"{BQ_DEST_DATASET}.pub_metadata_raw_{RUN_TIMESTAMP}"
+    map_table = f"{BQ_DEST_DATASET}.pub_id_map_{RUN_TIMESTAMP}"
+    frontiers_expr = f"j.PublisherId = {FRONTIERS_PUBLISHER_ID}"
+    if ENABLE_EDGE_WEIGHTS:
+        weight_expr = """
+          GREATEST(
+            0.01,
+            GREATEST(
+              0.01,
+              EXP(-(@end_year - COALESCE(p_tgt.PublishedYear, @end_year)) / @tau)
+            ) * IF(
+              p_src.JournalId IS NOT NULL
+              AND p_tgt.JournalId IS NOT NULL
+              AND p_src.JournalId = p_tgt.JournalId,
+              @self_weight,
+              1.0
+            )
+          )
+        """
+    else:
+        weight_expr = "1.0"
+
+    sql = f"""
+    CREATE TEMP TABLE edges AS
+    SELECT DISTINCT pc.PublicationId AS src, pc.CitedPublicationId AS tgt
+    FROM `{AIRAK_DATASET}.PublicationCitation` pc
+    JOIN `{AIRAK_DATASET}.Publication` p1 ON pc.PublicationId = p1.PublicationId
+    JOIN `{AIRAK_DATASET}.Publication` p2 ON pc.CitedPublicationId = p2.PublicationId
+    WHERE p1.PublishedYear BETWEEN @start_year AND @end_year
+      AND p2.PublishedYear BETWEEN @start_year AND @end_year;
+
+    CREATE OR REPLACE TABLE `{BQ_PROJECT}.{map_table}` AS
+    SELECT
+      pub_id,
+      ROW_NUMBER() OVER (ORDER BY pub_id) - 1 AS int_id
+    FROM (
+      SELECT src AS pub_id FROM edges
+      UNION DISTINCT
+      SELECT tgt AS pub_id FROM edges
+    );
+
+    CREATE OR REPLACE TABLE `{BQ_PROJECT}.{pubs_table}` AS
+    SELECT int_id, CAST(1 AS INT64) AS core_pub
+    FROM `{BQ_PROJECT}.{map_table}`;
+
+    CREATE OR REPLACE TABLE `{BQ_PROJECT}.{links_table}` AS
+    WITH weighted AS (
+      SELECT
+        s.int_id AS src_int,
+        t.int_id AS tgt_int,
+        {weight_expr} AS weight
+      FROM edges e
+      JOIN `{BQ_PROJECT}.{map_table}` s ON e.src = s.pub_id
+      JOIN `{BQ_PROJECT}.{map_table}` t ON e.tgt = t.pub_id
+      JOIN `{AIRAK_DATASET}.Publication` p_src ON e.src = p_src.PublicationId
+      JOIN `{AIRAK_DATASET}.Publication` p_tgt ON e.tgt = p_tgt.PublicationId
+    ),
+    undirected AS (
+      SELECT
+        IF(src_int < tgt_int, src_int, tgt_int) AS lo,
+        IF(src_int < tgt_int, tgt_int, src_int) AS hi,
+        SUM(weight) AS weight
+      FROM weighted
+      WHERE src_int != tgt_int
+      GROUP BY lo, hi
+    )
+    SELECT lo AS int_id1, hi AS int_id2, weight FROM undirected
+    UNION ALL
+    SELECT hi AS int_id1, lo AS int_id2, weight FROM undirected;
+
+    CREATE OR REPLACE TABLE `{BQ_PROJECT}.{meta_table}` AS
+    SELECT
+      m.int_id,
+      m.pub_id,
+      IF({frontiers_expr}, 1, 0) AS is_frontiers,
+      TRIM(REPLACE(
+        COALESCE(NULLIF(j.DisplayName, ''), CAST(j.JournalId AS STRING), ''),
+        CHR(9), ' '
+      )) AS journal,
+      COALESCE(
+        NULLIF(TRIM(COALESCE(
+          CAST(p.PublishedDate AS STRING),
+          CAST(p.PublishedYear AS STRING),
+          ''
+        )), ''),
+        '0000-01-01'
+      ) AS date,
+      TRIM(REPLACE(REPLACE(COALESCE(p.Title, ''), CHR(9), ' '), CHR(10), ' ')) AS title
+    FROM `{BQ_PROJECT}.{map_table}` m
+    LEFT JOIN `{AIRAK_DATASET}.Publication` p ON p.PublicationId = m.pub_id
+    LEFT JOIN `{AIRAK_DATASET}.Journal` j ON p.JournalId = j.JournalId;
+
+    SELECT
+      (SELECT COUNT(*) FROM `{BQ_PROJECT}.{map_table}`) AS n_nodes,
+      (SELECT COUNT(*) FROM edges) AS n_edges,
+      (SELECT COUNT(*) FROM `{BQ_PROJECT}.{links_table}`) AS n_links,
+      (SELECT SUM(is_frontiers) FROM `{BQ_PROJECT}.{meta_table}`) AS n_frontiers;
+    """
+    log.info(
+        "Building the global market in BigQuery for %s-%s "
+        "(nodes, metadata, and citation links)...",
+        YEAR_RANGE[0],
+        YEAR_RANGE[1],
+    )
+    client = bq_client()
+    job_config = bigquery.QueryJobConfig(
+        query_parameters=[
+            bigquery.ScalarQueryParameter("start_year", "INT64", START_YEAR),
+            bigquery.ScalarQueryParameter("end_year", "INT64", END_YEAR),
+            bigquery.ScalarQueryParameter("tau", "FLOAT64", TEMPORAL_DECAY_TAU),
+            bigquery.ScalarQueryParameter(
+                "self_weight", "FLOAT64", SELF_CITE_JOURNAL_WEIGHT
+            ),
+        ]
+    )
+    try:
+        counts = list(client.query(sql, job_config=job_config, location="EU").result())[0]
+    finally:
+        client.delete_table(f"{BQ_PROJECT}.{map_table}", not_found_ok=True)
+
+    n_nodes = int(counts.n_nodes or 0)
+    n_edges = int(counts.n_edges or 0)
+    n_links = int(counts.n_links or 0)
+    if n_nodes == 0 or n_links == 0:
+        raise SystemExit("Global export wrote no nodes or no citation links")
+    log.info(
+        "  pubs            : %s rows (%s Frontiers)",
+        f"{n_nodes:,}",
+        f"{int(counts.n_frontiers or 0):,}",
+    )
+    log.info("  pub_metadata    : %s rows, built in BigQuery", f"{n_nodes:,}")
+    log.info(
+        "  cit_links       : %s rows (%s directed edges, both directions stored)",
+        f"{n_links:,}",
+        f"{n_edges:,}",
+    )
+    log.info("  → BigQuery: %s", pubs_table)
+    log.info("  → BigQuery: %s", meta_table)
+    log.info("  → BigQuery: %s", links_table)
+    return n_nodes, n_edges, n_links
+
+
 def write_cwts_files(
     df_edges: pd.DataFrame,
     final_nodes: set[int],
@@ -720,53 +871,34 @@ def write_cwts_files(
 
     log.info(f"Building CWTS tables for BigQuery  ({len(sorted_pids):,} nodes)...")
 
-    # Convert DataFrame to dictionary for O(1) row access in loop
-    node_dict = node_lookup.to_dict("index")
-
     # 1. pubs
     pubs_df = pd.DataFrame(
-        {"int_id": [pid_to_int[pid] for pid in sorted_pids], "core_pub": 1}
+        {
+            "int_id": np.arange(len(sorted_pids), dtype="int64"),
+            "core_pub": np.int64(1),
+        }
     )
-    n_core = sum(1 for pid in sorted_pids if node_dict.get(pid, {}).get("IsFrontiers"))
+    if "IsFrontiers" in node_lookup.columns:
+        n_core = int(
+            node_lookup["IsFrontiers"].reindex(sorted_pids).fillna(False).sum()
+        )
+    else:
+        n_core = 0
     log.info(f"  pubs            : {len(pubs_df):,} rows  ({n_core:,} Frontiers)")
 
     if upload_to_bq:
         upload_dataframe(pubs_df, f"{BQ_DEST_DATASET}.pubs_raw_{timestamp}")
         log.info(f"  → BigQuery: {BQ_DEST_DATASET}.pubs_raw_{timestamp}")
 
-    # 2. pub_metadata
-    meta_rows = []
-    for pid in sorted_pids:
-        m = node_dict.get(pid, {})
-        meta_rows.append(
+    # 2. pub_metadata — id map only. Title, journal, and date stay in BigQuery.
+    if upload_to_bq:
+        id_map = pd.DataFrame(
             {
-                "int_id": pid_to_int[pid],
-                "pub_id": pid,
-                "is_frontiers": 1 if m.get("IsFrontiers") else 0,
-                "journal": (
-                    str(m.get("JournalName") or m.get("JournalId") or "")
-                    .replace("\t", " ")
-                    .strip()
-                ),
-                "date": str(
-                    m.get("PublishedDate") or m.get("PublishedYear") or ""
-                ).strip()
-                or "0000-01-01",
-                "title": str(m.get("Title") or "")
-                .replace("\t", " ")
-                .replace("\n", " ")
-                .strip(),
+                "int_id": np.arange(len(sorted_pids), dtype="int64"),
+                "pub_id": np.asarray(sorted_pids, dtype="int64"),
             }
         )
-    pub_metadata_df = pd.DataFrame(meta_rows)
-    del meta_rows
-    log.info(f"  pub_metadata    : {len(pub_metadata_df):,} rows")
-
-    if upload_to_bq:
-        upload_dataframe(
-            pub_metadata_df, f"{BQ_DEST_DATASET}.pub_metadata_raw_{timestamp}"
-        )
-        log.info(f"  → BigQuery: {BQ_DEST_DATASET}.pub_metadata_raw_{timestamp}")
+        materialize_pub_metadata(id_map, timestamp)
 
     # 3. cit_links
     df = df_edges.copy()
@@ -820,20 +952,21 @@ def main():
         journal_ids: list[int] = []
         frontiers_pub_ids: set[int] = set()
         all_journal_ids: set[int] = set()
+        bc_enabled = ENABLE_BC_EDGES
 
         if NETWORK_MODE == "global":
             log.info(
                 "Market: global (every publication in the year window, no journal filter)"
             )
-            df_edges, final_nodes = get_global_network_edges()
             # No bounded journal set in global mode — BC's `JournalId IN (...)`
             # filter would be meaningless and the cross-join would explode.
-            if ENABLE_BC_EDGES:
+            if bc_enabled:
                 log.warning(
                     "Global market: disabling bibliographic-coupling edges "
                     "(no journal scope; query would be unbounded)."
                 )
-                globals()["ENABLE_BC_EDGES"] = False
+                bc_enabled = False
+            n_nodes, n_edges, _n_links = materialize_global_network()
         else:
             if not JOURNAL_IDS_OVERRIDE:
                 raise SystemExit(
@@ -864,26 +997,23 @@ def main():
                 )
             final_nodes = final_nodes | frontiers_pub_ids
 
-        # Step 4: Node metadata (year + journal — needed for weights).
-        # Global market looks the nodes up in BigQuery again, so the query
-        # text never contains a publication id list.
-        if NETWORK_MODE == "global":
-            node_lookup = get_global_node_metadata()
-        else:
+            # Step 4: Node metadata (year + journal — needed for weights).
             node_lookup = get_node_metadata(final_nodes, journal_ids)
 
-        # Step 5: Edge weights
-        if ENABLE_EDGE_WEIGHTS:
-            df_edges = apply_edge_weights(df_edges, node_lookup)
-            df_bc = get_bc_edges(frontiers_pub_ids, all_journal_ids)
-            if len(df_bc):
-                df_edges = merge_edges(df_edges, df_bc)
-        else:
-            log.info("Edge weighting disabled — using weight=1.0")
-            df_edges["weight"] = 1.0
+            # Step 5: Edge weights
+            if ENABLE_EDGE_WEIGHTS:
+                df_edges = apply_edge_weights(df_edges, node_lookup)
+                df_bc = get_bc_edges(frontiers_pub_ids, all_journal_ids)
+                if len(df_bc):
+                    df_edges = merge_edges(df_edges, df_bc)
+            else:
+                log.info("Edge weighting disabled — using weight=1.0")
+                df_edges["weight"] = 1.0
 
-        # Step 6: Upload tables to BigQuery (no lasting local data files)
-        write_cwts_files(df_edges, final_nodes, node_lookup)
+            # Step 6: Upload tables to BigQuery (no lasting local data files)
+            write_cwts_files(df_edges, final_nodes, node_lookup)
+            n_nodes = len(final_nodes)
+            n_edges = len(df_edges)
 
         # Step 7: Save run metadata to BigQuery for dashboards
         import json
@@ -901,10 +1031,10 @@ def main():
             "edge_weighting_enabled": ENABLE_EDGE_WEIGHTS,
             "temporal_decay_tau": TEMPORAL_DECAY_TAU,
             "self_cite_journal_weight": SELF_CITE_JOURNAL_WEIGHT,
-            "bc_edges_enabled": ENABLE_BC_EDGES,
+            "bc_edges_enabled": bc_enabled,
             "bc_min_shared_refs": BC_MIN_SHARED_REFS,
-            "total_nodes": len(final_nodes),
-            "total_edges": len(df_edges),
+            "total_nodes": n_nodes,
+            "total_edges": n_edges,
         }
         metadata_df = pd.DataFrame([metadata_row])
         upload_dataframe(
