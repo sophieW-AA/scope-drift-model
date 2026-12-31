@@ -72,6 +72,29 @@ Default path (no flags) builds a **new network**, then runs Leiden, taxonomy nam
 
 No PDFs are produced by `main.py`. Useful flags: `--cluster-level {micro,meso,macro}`, `--journals "..."`, `--skip-leiden`, `--skip-taxonomy`, `--skip-dashboard`. See `python main.py --help`.
 
+### Run the whole pipeline
+
+```bash
+export PYTHONWARNINGS=ignore PROJECT=ocean-tech-adv-analytics-c-tfs REGION=europe-west2
+gcloud workflows execute scope-drift-run --project=$PROJECT --location=$REGION
+```
+
+This starts Cloud Workflow `scope-drift-run` in `europe-west2`. The workflow runs the copy of this repo on GitHub `main`, on Cloud Batch. Push this tree before starting it, or the job still uses the previous Leiden download.
+
+The Batch task needs the whole `n2-highmem-48`: 48 vCPU and about 360 GB (`memoryMib` 360000), a boot disk of about 200 GB, and `JAVA_XMX=320g`. A task left at 2 vCPU and 2 GB is killed when the jar starts.
+
+### One-year global test
+
+Same command, one publication year, global market, no journal list. Add `--data` so the workflow does not use the default multi-year window.
+
+```bash
+export PYTHONWARNINGS=ignore PROJECT=ocean-tech-adv-analytics-c-tfs REGION=europe-west2
+gcloud workflows execute scope-drift-run --project=$PROJECT --location=$REGION \
+  --data='{"network_mode":"global","start_year":"2025","end_year":"2025"}'
+```
+
+Change both years together. The export builds `pubs_raw`, `cit_links_raw`, and `pub_metadata_raw` in BigQuery. Leiden then exports the two numeric tables to Cloud Storage, copies them onto the machine for the jar, and loads `classification.txt` back. The default bucket is `gs://ocean-tech-adv-analytics-c-tfs-leiden-export` (EU). Set `LEIDEN_EXPORT_BUCKET` to use another EU bucket. The account running the job needs permission to write there.
+
 ### Partial / manual steps
 
 If you prefer running pieces yourself:
@@ -218,6 +241,8 @@ python src/clean_data_push.py --timestamp 20260721_122750
 | `JOURNALS` | (8 test journals in `main.py`) | Comma-separated journal names |
 | `START_YEAR` / `END_YEAR` | current year − 5 / current year | Export year window (rolling 5-year gap from `main.py`; the export scripts keep their own fallbacks when run standalone) |
 | `NETWORK_MODE` | `global` | `ego` / `full` / `global` (`main.py` default is `global`: no journal filter) |
+| `LEIDEN_EXPORT_BUCKET` | `{BQ_PROJECT}-leiden-export` | EU bucket Leiden uses to stage `pubs` and `cit_links` for the jar |
+| `JAVA_XMX` | machine memory minus 16 GB on Linux | Java heap for the Leiden jar, for example `320g` on `n2-highmem-48` |
 | `PRIMARY_COVERAGE` | `0.8` | Share of papers defining primary clusters |
 | `SCOPE_LLM_BORDERLINE_ENABLED` | `1` | LLM borderline communities |
 | `SCOPE_HARD_NEGATIVES_ENABLED` | `1` | Title hard-negative OOS rules |

@@ -204,6 +204,33 @@ def load_classification(path: str) -> None:
     log.info("  → BigQuery: %s.%s", BQ_DATASET, class_table)
 
 
+def java_bin() -> str:
+    """Path to java. The Batch Python image does not ship a JRE."""
+    override = (os.environ.get("JAVA_BIN") or "").strip()
+    if override:
+        return override
+    found = shutil.which("java")
+    if found:
+        return found
+    apt = shutil.which("apt-get")
+    if not apt:
+        raise SystemExit(
+            "java is not installed and apt-get is not available. "
+            "Install a JRE on the image or set JAVA_BIN."
+        )
+    log.info("java not found; installing openjdk-17-jre-headless")
+    env = os.environ.copy()
+    env["DEBIAN_FRONTEND"] = "noninteractive"
+    subprocess.run([apt, "update"], check=True, env=env)
+    subprocess.run(
+        [apt, "install", "-y", "openjdk-17-jre-headless"], check=True, env=env
+    )
+    found = shutil.which("java")
+    if not found:
+        raise SystemExit("openjdk-17-jre-headless installed but java is still not on PATH")
+    return found
+
+
 def java_heap() -> str:
     """Heap for the jar. Leave RAM for the OS, or honour JAVA_XMX (for example 700g)."""
     override = (os.environ.get("JAVA_XMX") or "").strip()
@@ -250,10 +277,12 @@ if not jar_path.exists():
     raise SystemExit(f"Missing CWTS jar: {jar_path}")
 
 heap = java_heap()
+java = java_bin()
 log.info("Java heap: %s", heap)
+log.info("Java binary: %s", java)
 result = subprocess.run(
     [
-        "java",
+        java,
         heap,
         "-cp",
         str(jar_path),
