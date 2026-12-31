@@ -18,12 +18,9 @@ import os
 import shutil
 import subprocess
 import sys
-import gc
 from pathlib import Path
 
-import pandas as pd
-import pandas_gbq
-from google.cloud import bigquery
+from google.cloud import bigquery, storage
 
 # Edit this when running Leiden alone on a specific export (ignored if
 # RUN_TIMESTAMP is set in the environment / by main).
@@ -121,6 +118,90 @@ log.info("  PUBS_TABLE              : %s", pubs_table)
 log.info("  LINKS_TABLE             : %s", links_table)
 
 client = bigquery.Client(project=BQ_PROJECT)
+# EU dataset exports only to an EU bucket. Created on first use when unset.
+EXPORT_BUCKET = (
+    os.environ.get("LEIDEN_EXPORT_BUCKET") or f"{BQ_PROJECT}-leiden-export"
+).strip()
+
+
+def export_bucket() -> storage.Bucket:
+    """Bucket that receives the jar's input files. BigQuery writes them; we only copy."""
+    storage_client = storage.Client(project=BQ_PROJECT)
+    bucket = storage_client.bucket(EXPORT_BUCKET)
+    if bucket.exists():
+        return bucket
+    log.info("Creating export bucket gs://%s (EU)", EXPORT_BUCKET)
+    return storage_client.create_bucket(bucket, location="EU")
+
+
+def export_query_to_file(sql: str, dest: str, prefix: str) -> int:
+    """EXPORT DATA to Cloud Storage, then concatenate the shards into one local file."""
+    bucket = export_bucket()
+    folder = f"scope-drift/{run_type}/{run_timestamp}/{prefix}"
+    uri = f"gs://{bucket.name}/{folder}/*.tsv"
+    export_sql = f"""
+    EXPORT DATA OPTIONS (
+      uri = '{uri}',
+      format = 'CSV',
+      overwrite = true,
+      header = false,
+      field_delimiter = '\\t'
+    ) AS
+    {sql}
+    """
+    log.info("Exporting %s", uri)
+    client.query(export_sql, location="EU").result()
+    blobs = sorted(bucket.list_blobs(prefix=f"{folder}/"), key=lambda blob: blob.name)
+    if not blobs:
+        raise SystemExit(f"BigQuery export wrote no files to {uri}")
+    rows = 0
+    with open(dest, "wb") as handle:
+        for blob in blobs:
+            log.info("  copying gs://%s/%s", bucket.name, blob.name)
+            with blob.open("rb") as src:
+                while True:
+                    chunk = src.read(8 * 1024 * 1024)
+                    if not chunk:
+                        break
+                    handle.write(chunk)
+                    rows += chunk.count(b"\n")
+            blob.delete()
+    log.info("  %s rows written to %s", f"{rows:,}", dest)
+    return rows
+
+
+def classification_ids_collapsed(path: str) -> bool:
+    """True when a multi-row file has only one publication id."""
+    seen: set[str] = set()
+    rows = 0
+    with open(path, encoding="utf-8") as handle:
+        for line in handle:
+            rows += 1
+            seen.add(line.split("\t", 1)[0].strip())
+            if len(seen) > 1:
+                return False
+    return rows > 1
+
+
+def load_classification(path: str) -> None:
+    """One load job of the file the jar wrote. The file is not read into pandas."""
+    table_id = f"{BQ_PROJECT}.{BQ_DATASET}.{class_table}"
+    job_config = bigquery.LoadJobConfig(
+        source_format=bigquery.SourceFormat.CSV,
+        field_delimiter="\t",
+        write_disposition=bigquery.WriteDisposition.WRITE_TRUNCATE,
+        schema=[
+            bigquery.SchemaField("int_id", "INTEGER"),
+            bigquery.SchemaField("micro", "INTEGER"),
+            bigquery.SchemaField("meso", "INTEGER"),
+            bigquery.SchemaField("macro", "INTEGER"),
+        ],
+    )
+    with open(path, "rb") as handle:
+        client.load_table_from_file(
+            handle, table_id, job_config=job_config, location="EU"
+        ).result()
+    log.info("  → BigQuery: %s.%s", BQ_DATASET, class_table)
 
 
 def java_heap() -> str:
@@ -143,29 +224,6 @@ def java_heap() -> str:
     return "-Xmx350g"
 
 
-def write_query_tsv(sql: str, path: str, columns: list[str], float_columns: set[str]) -> int:
-    """Stream a query to a tab file. The link table does not fit in memory twice."""
-    log.info("Writing %s", path)
-    rows = client.query(sql, location="EU").result(page_size=200_000)
-    written = 0
-    with open(path, "w", encoding="utf-8", newline="\n") as handle:
-        for row in rows:
-            parts = []
-            for column in columns:
-                value = row[column]
-                if column in float_columns:
-                    parts.append(f"{float(value):.6f}")
-                else:
-                    parts.append(str(int(value)))
-            handle.write("\t".join(parts))
-            handle.write("\n")
-            written += 1
-            if written % 5_000_000 == 0:
-                log.info("  %s rows written to %s", f"{written:,}", path)
-    log.info("  %s rows written to %s", f"{written:,}", path)
-    return written
-
-
 # --- Plain text files for the CWTS jar (cleaned up after upload) ---
 # Per-entity, per-run directory: a paper and a person Leiden can then run
 # at the same time under one run id without overwriting each other.
@@ -175,22 +233,17 @@ pubs_path = os.path.join(INPUT_DIR, "pubs.txt")
 cit_links_path = os.path.join(INPUT_DIR, "cit_links.txt")
 classification_path = os.path.join(INPUT_DIR, "classification.txt")
 
-write_query_tsv(
-    f"SELECT int_id, core_pub FROM `{BQ_PROJECT}.{BQ_DATASET}.{pubs_table}` "
-    f"ORDER BY int_id",
+export_query_to_file(
+    f"SELECT int_id, core_pub FROM `{BQ_PROJECT}.{BQ_DATASET}.{pubs_table}`",
     pubs_path,
-    ["int_id", "core_pub"],
-    set(),
+    "pubs",
 )
-write_query_tsv(
-    f"SELECT int_id1, int_id2, weight FROM `{BQ_PROJECT}.{BQ_DATASET}.{links_table}` "
-    f"ORDER BY int_id1, int_id2",
+export_query_to_file(
+    f"SELECT int_id1, int_id2, weight FROM `{BQ_PROJECT}.{BQ_DATASET}.{links_table}`",
     cit_links_path,
-    ["int_id1", "int_id2", "weight"],
-    {"weight"},
+    "cit_links",
 )
 log.info("temp files created for leiden")
-gc.collect()
 
 jar_path = Path(__file__).resolve().parent / "publicationclassification.jar"
 if not jar_path.exists():
@@ -230,13 +283,7 @@ if result.returncode != 0:
     shutil.rmtree(INPUT_DIR, ignore_errors=True)
     raise SystemExit(f"Leiden failed with return code {result.returncode}")
 
-classification = pd.read_csv(
-    classification_path,
-    sep="\t",
-    header=None,
-    names=["int_id", "micro", "meso", "macro"],
-)
-if len(classification) > 1 and classification["int_id"].nunique() == 1:
+if classification_ids_collapsed(classification_path):
     preview = Path(classification_path).read_text(encoding="utf-8")[:500]
     log.error("Classification file does not contain publication ids:\n%s", preview)
     raise SystemExit(
@@ -245,13 +292,7 @@ if len(classification) > 1 and classification["int_id"].nunique() == 1:
     )
 
 print(f"Log written to: {LOG_DIR}")
-
-pandas_gbq.to_gbq(
-    classification,
-    f"{BQ_DATASET}.{class_table}",
-    project_id=BQ_PROJECT,
-    if_exists="replace",
-)
+load_classification(classification_path)
 print(f"  → BigQuery: {BQ_DATASET}.{class_table}")
 
 shutil.rmtree(INPUT_DIR, ignore_errors=True)
